@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.sidecarfix-xe.sysctl</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>for i in $(seq 1 60); do /usr/sbin/sysctl -w debug.nvaccel_pageoff_unlocked_wait=1 2&gt;/dev/null &amp;&amp; exit 0; /usr/sbin/sysctl debug.xeintelfb_blank &gt;/dev/null 2&gt;&amp;1 &amp;&amp; exit 0; sleep 1; done; exit 0</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>
