@@ -9,7 +9,7 @@ User-space Apple Sidecar fix for x86_64 macOS laptops running Intel Xe graphics 
 `XeGfx.kext` currently brings up `GT0` 3D/compute only without `GT1` VDBOX hardware video encode, and `avconferenced`'s sandbox blocks `libvulkan_intel.dylib` while `VideoProcessing` falls back to single-core `ftvc.sw` (9.7 fps) or errors out with `-12902` on HEVC. `SidecarFix-Xe` ships as pure Apache-2.0 code with a two-tier H.264 pipeline (`2420 × 1668` tested on Core Ultra 7 255HX):
 
 1. Zero-dependency baseline (default): redirects `VideoProcessing` from single-core `ftvc.sw` to Apple's multi-threaded `com.apple.videotoolbox.videoencoder.h264` (`CAVLC`, 16 slices, `AllowFrameReordering=0`). Works out of the box after `sudo ./install.sh` with zero third-party libraries; 27.2–32.2 fps during continuous full-window drag, 60 fps on normal desktop/editor updates.
-2. Optional `libx264` 60 fps acceleration: if `install.sh` finds an x86_64 `libx264*.dylib` on the host (`/usr/local/lib`, `/opt/homebrew/lib`, or `LIBX264_PATH`), it copies and ad-hoc signs it into `/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/libx264_sidecar.dylib` so sandboxed `avconferenced` can `dlopen` it at runtime. Sustained 60 fps in Sidecar (82.3 fps throughput at `2420 × 1668` even with inline decode, 12-thread sliced `ultrafast` + `zerolatency`).
+2. Optional `libx264` 60 fps acceleration: if `install.sh` finds an x86_64 `libx264*.dylib` on the host (`/usr/local/lib`, `/opt/homebrew/lib`, or `LIBX264_PATH`), it copies and ad-hoc signs it into `/Library/GPUBundles/XeMTLDriver.bundle/Contents/MacOS/libx264_sidecar.dylib` so sandboxed `avconferenced` can `dlopen` it at runtime. Live Sidecar session measured 59.96 fps with `Lost=0, FIR=0` (`2420 × 1668`, 4-slice `ultrafast` + `zerolatency`, `crf=23`, `vbv-maxrate=28000`, `vbv-bufsize=1400`).
 
 No GPL code is bundled in this repository.
 
@@ -70,7 +70,7 @@ Evaluated in `avconferenced`, `SidecarDisplayAgent`, and `vcp*`:
 - `XeGfx.kext` has no VDBOX media driver yet; encoding runs on CPU.
 - Streams H.264 `4:2:0` (`420v`), not `4:4:4`. Saturated red/blue 1 px text edges are softer than HEVC `444f` in [SidecarFix-NV](https://github.com/KSLengYu/SidecarFix-NV).
 - Without `libx264`, sustained full-screen window dragging at `2420 × 1668` drops to ~32.2 fps on Core Ultra 7 255HX.
-- Inline prologues for `VideoToolbox` and `CoreGraphics` are checked before patching (verified on macOS 26.7.3 `25G342`); if a future macOS build changes a function prologue, that hook logs `prologue mismatch` and skips patching instead of crashing.
+- `VideoToolbox`, `VideoProcessing`, and `CoreGraphics` inline prologues/signatures are checked before patching (verified on macOS 26.7.3 `25G342`); if a future macOS build changes them, those hooks log a mismatch and skip patching instead of crashing.
 
 ## Credits & License
 

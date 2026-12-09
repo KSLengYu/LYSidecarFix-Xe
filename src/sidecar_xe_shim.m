@@ -23,6 +23,8 @@
 #import <objc/message.h>
 #import <dlfcn.h>
 #import <mach/mach.h>
+#import <mach-o/dyld.h>
+#import <mach-o/getsect.h>
 #import <os/log.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -181,6 +183,10 @@ typedef struct {
     VTCompressionOutputCallback cb;
     void *refCon;
     CMVideoFormatDescriptionRef fmtDesc;
+    uint8_t spsBuf[128];
+    uint8_t ppsBuf[64];
+    size_t spsLen;
+    size_t ppsLen;
     dispatch_queue_t queue;
     int64_t frameIdx;
     uint64_t seq;
@@ -236,7 +242,7 @@ static BOOL x264_ctx_attach(VTCompressionSessionRef sess, int w, int h,
     param.i_bitdepth = 8;
 
     fn_x264_param_parse(&param, "log-level", "error");
-    fn_x264_param_parse(&param, "threads", "12");
+    fn_x264_param_parse(&param, "threads", "4");
     fn_x264_param_parse(&param, "sliced-threads", "1");
     fn_x264_param_parse(&param, "slices", "4");
     fn_x264_param_parse(&param, "annexb", "0");
@@ -244,16 +250,16 @@ static BOOL x264_ctx_attach(VTCompressionSessionRef sess, int w, int h,
     fn_x264_param_parse(&param, "cabac", "1");
     fn_x264_param_parse(&param, "8x8dct", "1");
     fn_x264_param_parse(&param, "fps", "60/1");
-    fn_x264_param_parse(&param, "keyint", "120");
+    fn_x264_param_parse(&param, "keyint", "infinite");
     fn_x264_param_parse(&param, "keyint-min", "1");
     fn_x264_param_parse(&param, "scenecut", "0");
     fn_x264_param_parse(&param, "bframes", "0");
     fn_x264_param_parse(&param, "ref", "1");
     fn_x264_param_parse(&param, "rc-lookahead", "0");
     fn_x264_param_parse(&param, "sync-lookahead", "0");
-    fn_x264_param_parse(&param, "crf", "21");
-    fn_x264_param_parse(&param, "vbv-maxrate", "36000");
-    fn_x264_param_parse(&param, "vbv-bufsize", "12000");
+    fn_x264_param_parse(&param, "crf", "23");
+    fn_x264_param_parse(&param, "vbv-maxrate", "28000");
+    fn_x264_param_parse(&param, "vbv-bufsize", "1400");
     fn_x264_param_parse(&param, "colorprim", "bt709");
     fn_x264_param_parse(&param, "transfer", "bt709");
     fn_x264_param_parse(&param, "colormatrix", "bt709");
@@ -298,7 +304,7 @@ static BOOL x264_ctx_attach(VTCompressionSessionRef sess, int w, int h,
     pthread_mutex_unlock(&g_x264_lock);
 
     if (evicted) x264_ctx_destroy(evicted);
-    os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: x264 session ready %dx%d (12-thread sliced zerolatency)", w, h);
+    os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: x264 session ready %dx%d (4-slice zerolatency)", w, h);
     return YES;
 }
 
@@ -358,6 +364,66 @@ static void *make_inline_hook(const char *name, void *target, const uint8_t *exp
     }
     os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: hooked %{public}s", name);
     return tramp;
+}
+
+static const uint8_t *find_pattern_unique(const uint8_t *start, size_t len,
+                                          const uint8_t *pat, const uint8_t *mask,
+                                          size_t plen, int *out_hits) {
+    if (!start || !pat || !mask || plen == 0 || len < plen) {
+        if (out_hits) *out_hits = 0;
+        return NULL;
+    }
+    const uint8_t *hit = NULL;
+    int hits = 0;
+    size_t limit = len - plen;
+    for (size_t i = 0; i <= limit; i++) {
+        BOOL ok = YES;
+        for (size_t j = 0; j < plen; j++) {
+            if (mask[j] && start[i + j] != pat[j]) {
+                ok = NO;
+                break;
+            }
+        }
+        if (ok) {
+            hit = start + i;
+            hits++;
+            if (hits > 1) break;
+        }
+    }
+    if (out_hits) *out_hits = hits;
+    return (hits == 1) ? hit : NULL;
+}
+
+static void patch_videoprocessing_eod(void) {
+    const void *vp_base = NULL;
+    uint32_t vcnt = _dyld_image_count();
+    for (uint32_t i = 0; i < vcnt; i++) {
+        const char *nm = _dyld_get_image_name(i);
+        if (nm && strlen(nm) >= 16 && strcmp(nm + strlen(nm) - 16, "/VideoProcessing") == 0) {
+            vp_base = _dyld_get_image_header(i);
+            break;
+        }
+    }
+    if (!vp_base) {
+        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: VideoProcessing image not loaded");
+        return;
+    }
+    unsigned long text_sz = 0;
+    const uint8_t *text_ptr = getsectiondata((const struct mach_header_64 *)vp_base,
+                                             "__TEXT", "__text", &text_sz);
+    const uint8_t p3[] = {0x84,0xc0, 0x74,0x00, 0x49,0x8b,0xb4,0x24,0x00,0x00,0x00,0x00,
+                          0x41,0x8b,0x44,0x24,0x00, 0x31,0xd2, 0x3d,0x30,0x63,0x76,0x68};
+    const uint8_t m3[] = {1,1, 1,0, 1,1,1,1,0,0,1,1, 1,1,1,1,0, 1,1, 1,1,1,1,1};
+    int h3 = 0;
+    const uint8_t *hit3 = find_pattern_unique(text_ptr, (size_t)text_sz, p3, m3, sizeof(p3), &h3);
+    if (hit3) {
+        const uint8_t jmpb = 0xeb;
+        BOOL ok = patch_mem((void *)(hit3 + 2), &jmpb, 1);
+        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: VCP EOD patch +%td ok=%d",
+               hit3 + 2 - (const uint8_t *)vp_base, (int)ok);
+    } else {
+        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: VCP EOD pattern not unique (hits=%d)", h3);
+    }
 }
 
 /* ---------------- VideoToolbox hooks (Tier 1 Apple VT + Tier 2 x264) ---------------- */
@@ -642,13 +708,29 @@ static OSStatus hook_VTEncodeFrame(VTCompressionSessionRef sess, CVImageBufferRe
         }
 
         if (sps && pps && spsLen > 0 && ppsLen > 0) {
-            const uint8_t *psPtrs[2] = { sps, pps };
-            const size_t psSizes[2] = { spsLen, ppsLen };
-            CMVideoFormatDescriptionRef newFmt = NULL;
-            if (CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, 2,
-                                                                    psPtrs, psSizes, 4, &newFmt) == noErr && newFmt) {
-                if (ctx->fmtDesc) CFRelease(ctx->fmtDesc);
-                ctx->fmtDesc = newFmt;
+            BOOL changed = !ctx->fmtDesc ||
+                           spsLen != ctx->spsLen || ppsLen != ctx->ppsLen ||
+                           spsLen > sizeof(ctx->spsBuf) || ppsLen > sizeof(ctx->ppsBuf) ||
+                           memcmp(ctx->spsBuf, sps, spsLen) != 0 ||
+                           memcmp(ctx->ppsBuf, pps, ppsLen) != 0;
+            if (changed) {
+                const uint8_t *psPtrs[2] = { sps, pps };
+                const size_t psSizes[2] = { spsLen, ppsLen };
+                CMVideoFormatDescriptionRef newFmt = NULL;
+                if (CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, 2,
+                                                                        psPtrs, psSizes, 4, &newFmt) == noErr && newFmt) {
+                    if (ctx->fmtDesc) CFRelease(ctx->fmtDesc);
+                    ctx->fmtDesc = newFmt;
+                    if (spsLen <= sizeof(ctx->spsBuf) && ppsLen <= sizeof(ctx->ppsBuf)) {
+                        memcpy(ctx->spsBuf, sps, spsLen);
+                        memcpy(ctx->ppsBuf, pps, ppsLen);
+                        ctx->spsLen = spsLen;
+                        ctx->ppsLen = ppsLen;
+                    } else {
+                        ctx->spsLen = 0;
+                        ctx->ppsLen = 0;
+                    }
+                }
             }
         }
 
@@ -690,7 +772,7 @@ static OSStatus hook_VTEncodeFrame(VTCompressionSessionRef sess, CVImageBufferRe
         CMSampleTimingInfo timing;
         timing.duration = dur;
         timing.presentationTimeStamp = pts;
-        timing.decodeTimeStamp = pts;
+        timing.decodeTimeStamp = kCMTimeInvalid;
 
         CMSampleBufferRef sbuf = NULL;
         OSStatus sst = CMSampleBufferCreateReady(kCFAllocatorDefault, bb, ctx->fmtDesc,
@@ -758,8 +840,12 @@ static void bgra_2rows_to_420v_avx2(const uint8_t * restrict src0,
     const __m128i vg128    = _mm_set1_epi32(-102);
     const __m128i vb128    = _mm_set1_epi32(-10);
 
+    const BOOL aligned32 = ((((uintptr_t)src0 | (uintptr_t)src1) & 31u) == 0);
+
     for (; x + 8 <= w; x += 8) {
-        __m256i px0 = _mm256_loadu_si256((const __m256i *)(src0 + x * 4));
+        __m256i px0 = aligned32
+            ? _mm256_stream_load_si256((const __m256i *)(src0 + x * 4))
+            : _mm256_loadu_si256((const __m256i *)(src0 + x * 4));
         __m256i b0 = _mm256_and_si256(px0, mff);
         __m256i g0 = _mm256_and_si256(_mm256_srli_epi32(px0, 8), mff);
         __m256i r0 = _mm256_and_si256(_mm256_srli_epi32(px0, 16), mff);
@@ -774,7 +860,9 @@ static void bgra_2rows_to_420v_avx2(const uint8_t * restrict src0,
         __m128i y0_8  = _mm_packus_epi16(_mm256_castsi256_si128(y0_16), _mm_setzero_si128());
         _mm_storel_epi64((__m128i *)(dstY0 + x), y0_8);
 
-        __m256i px1 = _mm256_loadu_si256((const __m256i *)(src1 + x * 4));
+        __m256i px1 = aligned32
+            ? _mm256_stream_load_si256((const __m256i *)(src1 + x * 4))
+            : _mm256_loadu_si256((const __m256i *)(src1 + x * 4));
         __m256i b1 = _mm256_and_si256(px1, mff);
         __m256i g1 = _mm256_and_si256(_mm256_srli_epi32(px1, 8), mff);
         __m256i r1 = _mm256_and_si256(_mm256_srli_epi32(px1, 16), mff);
@@ -904,8 +992,11 @@ static Cpu420Pool *create_cpu420_pool(size_t w, size_t h) {
     return pool;
 }
 
-static void convert_bgra_to_420v(IOSurfaceRef src, IOSurfaceRef dst) {
+static void convert_bgra_to_420v(IOSurfaceRef src, IOSurfaceRef dst,
+                                 double *outLockMs, double *outCscMs) {
+    double tl0 = CFAbsoluteTimeGetCurrent();
     IOSurfaceLock(src, kIOSurfaceLockReadOnly, NULL);
+    double lockMs = (CFAbsoluteTimeGetCurrent() - tl0) * 1000.0;
     IOSurfaceLock(dst, 0, NULL);
     const uint8_t *srcBase = (const uint8_t *)IOSurfaceGetBaseAddress(src);
     size_t srcBPR = IOSurfaceGetBytesPerRow(src);
@@ -920,6 +1011,7 @@ static void convert_bgra_to_420v(IOSurfaceRef src, IOSurfaceRef dst) {
     size_t copyW = sw < dw ? sw : dw;
     size_t copyH = sh < dh ? sh : dh;
     size_t pairs = (copyH + 1) / 2;
+    double tc0 = CFAbsoluteTimeGetCurrent();
     if (srcBase && dstYBase && dstUVBase && copyW > 0 && pairs > 0) {
         const size_t bands = 16;
         dispatch_queue_t dq = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -938,8 +1030,11 @@ static void convert_bgra_to_420v(IOSurfaceRef src, IOSurfaceRef dst) {
             }
         });
     }
+    double cscMs = (CFAbsoluteTimeGetCurrent() - tc0) * 1000.0;
     IOSurfaceUnlock(dst, 0, NULL);
     IOSurfaceUnlock(src, kIOSurfaceLockReadOnly, NULL);
+    if (outLockMs) *outLockMs = lockMs;
+    if (outCscMs) *outCscMs = cscMs;
 }
 
 static CGDisplayStreamRef hook_CGDS_DQ(CGDirectDisplayID disp, size_t w, size_t h,
@@ -952,24 +1047,40 @@ static CGDisplayStreamRef hook_CGDS_DQ(CGDirectDisplayID disp, size_t w, size_t 
     [mp removeObjectForKey:@"kCGDisplayStreamUseVideoToolbox"];
     [mp removeObjectForKey:@"CGDisplayStreamBackgroundColor"];
 
+    CFStringRef *qdSym = (CFStringRef *)dlsym(RTLD_DEFAULT, "kCGDisplayStreamQueueDepth");
+    CFStringRef *mftSym = (CFStringRef *)dlsym(RTLD_DEFAULT, "kCGDisplayStreamMinimumFrameTime");
+    NSString *qdKey = (qdSym && *qdSym) ? (__bridge NSString *)(*qdSym) : @"kCGDisplayStreamQueueDepth";
+    NSString *mftKey = (mftSym && *mftSym) ? (__bridge NSString *)(*mftSym) : @"kCGDisplayStreamMinimumFrameTime";
+
+    int inQD = [mp[qdKey] isKindOfClass:[NSNumber class]] ? [mp[qdKey] intValue] : -1;
+    if (inQD < 0 && [mp[@"kCGDisplayStreamQueueDepth"] isKindOfClass:[NSNumber class]]) {
+        inQD = [mp[@"kCGDisplayStreamQueueDepth"] intValue];
+    }
+    double inMFT = [mp[mftKey] isKindOfClass:[NSNumber class]] ? [mp[mftKey] doubleValue] : -1.0;
+
     BOOL use_cpu420 = g_use_avx2_csc && (w >= 800 && h >= 600);
     if (use_cpu420) {
         fmt = 0x42475241; /* BGRA: bypass WindowServer Metal YUV CSC stall */
         [mp removeObjectForKey:@"kCGDisplayStreamIOSurfaceProperties"];
         [mp removeObjectForKey:@"kCGDisplayStreamColorSpace"];
+        if (inQD < 6) {
+            mp[qdKey] = @(6);
+        }
     }
 
     Cpu420Pool *cpuPool = use_cpu420 ? create_cpu420_pool(w, h) : NULL;
     __block double rate_t0 = CFAbsoluteTimeGetCurrent();
-    __block int rate_st0 = 0, rate_st1 = 0;
-    __block double csc_sum = 0.0, csc_max = 0.0;
+    __block double last_st0_t = 0.0, gap_sum = 0.0, gap_max = 0.0;
+    __block int rate_st0 = 0, rate_st1 = 0, gap_cnt = 0;
+    __block double lock_sum = 0.0, csc_sum = 0.0, csc_max = 0.0, h_sum = 0.0;
 
     CGDisplayStreamFrameAvailableHandler wh = handler ? ^(CGDisplayStreamFrameStatus status,
                                                          uint64_t t,
                                                          IOSurfaceRef surf,
                                                          CGDisplayStreamUpdateRef upd) {
+        double cb_enter = CFAbsoluteTimeGetCurrent();
         IOSurfaceRef passSurf = surf;
-        double csc_ms = 0.0;
+        double lock_ms = 0.0, csc_ms = 0.0;
         if (cpuPool && status == 0 && surf != NULL) {
             IOSurfaceRef chosen = NULL;
             for (int k = 0; k < CPU420_SLOTS; k++) {
@@ -984,37 +1095,55 @@ static CGDisplayStreamRef hook_CGDS_DQ(CGDirectDisplayID disp, size_t w, size_t 
                 chosen = cpuPool->surfs[cpuPool->idx];
                 cpuPool->idx = (cpuPool->idx + 1) % CPU420_SLOTS;
             }
-            double tc0 = g_debug ? CFAbsoluteTimeGetCurrent() : 0.0;
-            convert_bgra_to_420v(surf, chosen);
-            if (g_debug) csc_ms = (CFAbsoluteTimeGetCurrent() - tc0) * 1000.0;
+            convert_bgra_to_420v(surf, chosen, &lock_ms, &csc_ms);
             passSurf = chosen;
         }
+        double h0 = CFAbsoluteTimeGetCurrent();
         handler(status, t, passSurf, upd);
-        if (g_debug) {
-            if (status == 0) {
-                rate_st0++;
-                csc_sum += csc_ms;
-                if (csc_ms > csc_max) csc_max = csc_ms;
-            } else {
-                rate_st1++;
+        double now = CFAbsoluteTimeGetCurrent();
+        double h_ms = (now - h0) * 1000.0;
+        if (status == 0) {
+            rate_st0++;
+            lock_sum += lock_ms;
+            csc_sum += csc_ms;
+            if (csc_ms > csc_max) csc_max = csc_ms;
+            h_sum += h_ms;
+            if (last_st0_t > 0.0) {
+                double gms = (cb_enter - last_st0_t) * 1000.0;
+                gap_sum += gms;
+                gap_cnt++;
+                if (gms > gap_max) gap_max = gms;
             }
-            double now = CFAbsoluteTimeGetCurrent();
-            double dt = now - rate_t0;
-            if (dt >= 1.0 && (rate_st0 > 0 || rate_st1 > 0)) {
+            last_st0_t = cb_enter;
+        } else {
+            rate_st1++;
+        }
+        double dt = now - rate_t0;
+        double period = g_debug ? 1.0 : 5.0;
+        if (dt >= period) {
+            if (rate_st0 > 0 || (g_debug && rate_st1 > 0)) {
                 os_log(OS_LOG_DEFAULT,
-                       "SidecarFix-Xe: CGDS_RATE st0=%d st1=%d dt=%.3f csc_avg=%.2fms csc_max=%.2fms tier=%{public}s",
+                       "SidecarFix-Xe: CGDS_RATE st0=%d st1=%d dt=%.2f lock_avg=%.2fms csc_avg=%.2fms csc_max=%.2fms h_avg=%.2fms gap_avg=%.1fms gap_max=%.1fms tier=%{public}s",
                        rate_st0, rate_st1, dt,
+                       rate_st0 > 0 ? (lock_sum / rate_st0) : 0.0,
                        rate_st0 > 0 ? (csc_sum / rate_st0) : 0.0,
-                       csc_max, g_x264_ready ? "x264" : "apple-vt");
-                rate_t0 = now;
-                rate_st0 = 0; rate_st1 = 0; csc_sum = 0.0; csc_max = 0.0;
+                       csc_max,
+                       rate_st0 > 0 ? (h_sum / rate_st0) : 0.0,
+                       gap_cnt > 0 ? (gap_sum / gap_cnt) : 0.0,
+                       gap_max, g_x264_ready ? "x264" : "apple-vt");
             }
+            rate_t0 = now;
+            rate_st0 = 0; rate_st1 = 0; gap_cnt = 0;
+            lock_sum = 0.0; csc_sum = 0.0; csc_max = 0.0; h_sum = 0.0;
+            gap_sum = 0.0; gap_max = 0.0;
         }
     } : nil;
 
     CGDisplayStreamRef ds = g_orig_cgds(disp, w, h, fmt, (__bridge CFDictionaryRef)mp, q, wh);
-    os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: CGDisplayStream disp=%u %zux%zu fmt=0x%x cpu420=%d tier=%{public}s -> %p",
-           disp, w, h, (unsigned)fmt, (int)(cpuPool != NULL), g_x264_ready ? "x264" : "apple-vt", ds);
+    os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: CGDisplayStream disp=%u %zux%zu fmt=0x%x cpu420=%d qd=%d->%d mft=%.4f tier=%{public}s -> %p",
+           disp, w, h, (unsigned)fmt, (int)(cpuPool != NULL), inQD,
+           [mp[qdKey] isKindOfClass:[NSNumber class]] ? [mp[qdKey] intValue] : -1,
+           inMFT, g_x264_ready ? "x264" : "apple-vt", ds);
     return ds;
 }
 
@@ -1151,6 +1280,7 @@ static void xe_shim_init(void) {
 
     dlopen("/System/Library/PrivateFrameworks/AVConference.framework/AVConference", RTLD_LAZY | RTLD_GLOBAL);
     dlopen("/System/Library/PrivateFrameworks/VideoProcessing.framework/VideoProcessing", RTLD_LAZY | RTLD_GLOBAL);
+    patch_videoprocessing_eod();
 
     /* Ensure both SidecarDisplayAgent and avconferenced negotiate 1-tile 60fps H.264 (Payload 123) */
     const char *clsNames[] = {"VCHardwareSettings", "VCHardwareSettingsMac", "VCModeSpecificHardwareSettings"};
