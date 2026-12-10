@@ -76,4 +76,4 @@ sudo ./uninstall.sh
 
 - [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx)
 - [SidecarFix-NV](https://github.com/KSLengYu/SidecarFix-NV)
-- [Apache License 2.0](LICENSE)，Copyright 2026 LEENTTC (KSLengYu)，详见 [NOTICE](NOTICE)。
+- [Apache License 2.0](LICENSE)，Copyright 2026 KSLengYu，详见 [NOTICE](NOTICE)。

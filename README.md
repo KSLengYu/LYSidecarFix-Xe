@@ -76,4 +76,4 @@ Evaluated in `avconferenced`, `SidecarDisplayAgent`, and `vcp*`:
 
 - [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx)
 - [SidecarFix-NV](https://github.com/KSLengYu/SidecarFix-NV)
-- [Apache License 2.0](LICENSE), Copyright 2026 LEENTTC (KSLengYu). See [NOTICE](NOTICE).
+- [Apache License 2.0](LICENSE), Copyright 2026 KSLengYu. See [NOTICE](NOTICE).
