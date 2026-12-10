@@ -1,4 +1,7 @@
 #!/bin/bash
+# SidecarFix-Xe uninstaller.
+# Copyright 2026 KSLengYu
+# SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
 if [ "$(id -u)" -ne 0 ]; then
