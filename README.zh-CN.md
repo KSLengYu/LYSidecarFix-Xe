@@ -4,6 +4,8 @@
 
 面向 [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx)（`XeMTLDriver.bundle`）Intel Xe 核显黑苹果笔记本的用户态随航（Sidecar）修复组件。
 
+> 说明：本工具依赖的 [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) 暂未完美支持随航功能（见下方局限说明）。
+
 ## 双档编码说明（置顶）
 
 `XeGfx.kext` 目前只点亮了 `GT0` 渲染/计算单元，未接入 `GT1` VDBOX 硬件编码器；同时 `avconferenced` 沙盒会拦截 `libvulkan_intel.dylib`，系统默认的 `VideoProcessing` 在 HEVC 下直接报 `-12902` 断开，切回 H.264 又会落到单核 `ftvc.sw`（仅 9.7 fps）。本仓库保持纯 Apache 2.0 协议，采用“系统内置编码保底 + 可选 `x264` 满帧加速”两档机制（Core Ultra 7 255HX、`2420 × 1668` 实测）：
@@ -67,7 +69,7 @@ sudo ./uninstall.sh
 
 ## 局限
 
-- `XeGfx.kext` 尚未支持 VDBOX 媒体引擎，编码运行在 CPU 上。
+- 依赖的 [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) 暂未完美支持随航功能：`XeGfx.kext` 尚未接好 VDBOX 硬编与核显随航显示通路，连续拖动时仍会卡顿，当前编码也运行在 CPU 上。
 - 画面传输格式为 H.264 `4:2:0`（`420v`），不支持 `4:4:4`，红底蓝字等高饱和度 1 px 彩边锐度不如 [SidecarFix-NV](https://github.com/KSLengYu/SidecarFix-NV) 的 HEVC `444f`。
 - 未安装 `libx264` 时，Core Ultra 7 255HX 在 `2420 × 1668` 下连续全屏拖动大窗口的帧率约为 32.2 fps。
 - `VideoToolbox`、`VideoProcessing` 与 `CoreGraphics` 入口在打补丁前会校验特征字节（已在 macOS 26.7.3 `25G342` 验证）；若后续系统更新改动了函数指令，对应 Hook 会跳过而不把进程打崩。

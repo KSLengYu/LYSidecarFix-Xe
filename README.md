@@ -4,6 +4,8 @@
 
 User-space Apple Sidecar fix for x86_64 macOS laptops running Intel Xe graphics via [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) (`XeMTLDriver.bundle`).
 
+> Note: The underlying [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) driver this shim depends on does not have full/stable Sidecar support yet (see Limitations).
+
 ## Dual-Tier Encoding (Top Note)
 
 `XeGfx.kext` currently brings up `GT0` 3D/compute only without `GT1` VDBOX hardware video encode, and `avconferenced`'s sandbox blocks `libvulkan_intel.dylib` while `VideoProcessing` falls back to single-core `ftvc.sw` (9.7 fps) or errors out with `-12902` on HEVC. `SidecarFix-Xe` ships as pure Apache-2.0 code with a two-tier H.264 pipeline (`2420 × 1668` tested on Core Ultra 7 255HX):
@@ -67,7 +69,7 @@ Evaluated in `avconferenced`, `SidecarDisplayAgent`, and `vcp*`:
 
 ## Limitations
 
-- `XeGfx.kext` has no VDBOX media driver yet; encoding runs on CPU.
+- The underlying [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) driver it depends on is not fully ready for Sidecar yet: `XeGfx.kext` lacks a VDBOX media encoder, continuous dragging stutters on the current iGPU Sidecar path, and encoding here runs on CPU.
 - Streams H.264 `4:2:0` (`420v`), not `4:4:4`. Saturated red/blue 1 px text edges are softer than HEVC `444f` in [SidecarFix-NV](https://github.com/KSLengYu/SidecarFix-NV).
 - Without `libx264`, sustained full-screen window dragging at `2420 × 1668` drops to ~32.2 fps on Core Ultra 7 255HX.
 - `VideoToolbox`, `VideoProcessing`, and `CoreGraphics` inline prologues/signatures are checked before patching (verified on macOS 26.7.3 `25G342`); if a future macOS build changes them, those hooks log a mismatch and skip patching instead of crashing.
