@@ -19,6 +19,7 @@
 #import <CoreVideo/CoreVideo.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <IOSurface/IOSurface.h>
+#include <IOKit/IOKitLib.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <dlfcn.h>
@@ -38,8 +39,31 @@
 
 static const char kSidecarFixXeMarker[] __attribute__((used)) = "SidecarFix-Xe";
 
+typedef enum {
+    XE_TIER_APPLE_VT = 0,
+    XE_TIER_X264     = 1,
+    XE_TIER_XE_H264  = 2,
+    XE_TIER_XE_HEVC  = 3,
+} SidecarTier;
+
+static SidecarTier g_tier = XE_TIER_APPLE_VT;
 static BOOL g_use_avx2_csc = YES;
 static BOOL g_debug = NO;
+static int g_maxKeyInt = 90;
+static int g_maxBitrateBps = 0;
+
+static const char *tier_name(SidecarTier t) {
+    switch (t) {
+        case XE_TIER_XE_HEVC: return "xe-hevc";
+        case XE_TIER_XE_H264: return "xe-h264";
+        case XE_TIER_X264:    return "x264";
+        default:              return "apple-vt";
+    }
+}
+
+static BOOL is_xe_tier(void) {
+    return g_tier == XE_TIER_XE_H264 || g_tier == XE_TIER_XE_HEVC;
+}
 
 /* ---------------- Optional dynamic libx264 tier (zero compile-time dependency) ---------------- */
 
@@ -119,30 +143,52 @@ static BOOL is_root_owned_safe(const char *path) {
     return dst.st_uid == 0 && !(dst.st_mode & (S_IWGRP | S_IWOTH));
 }
 
-static void try_init_x264(void) {
-    const char *encEnv = getenv("SIDECARFIX_ENCODER");
-    if (encEnv && strcasecmp(encEnv, "vt") == 0) {
-        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: SIDECARFIX_ENCODER=vt -> using Apple VideoToolbox H.264 baseline");
-        return;
+static BOOL try_init_xeenc(void) {
+    Dl_info di;
+    if (!dladdr((const void *)try_init_xeenc, &di) || !di.dli_fname) return NO;
+    char dirbuf[1024], dylibPath[1200];
+    strlcpy(dirbuf, di.dli_fname, sizeof(dirbuf));
+    snprintf(dylibPath, sizeof(dylibPath), "%s/libxeencvt.dylib", dirname(dirbuf));
+
+    if (!is_root_owned_safe(dylibPath)) {
+        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: libxeencvt.dylib not found/root-owned at %{public}s", dylibPath);
+        return NO;
     }
 
+    void *h = dlopen(dylibPath, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: dlopen(%{public}s) failed: %{public}s", dylibPath, dlerror());
+        return NO;
+    }
+    int32_t (*reg)(int) = dlsym(h, "XeEncVT_Register");
+    if (!reg) {
+        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: missing XeEncVT_Register in %{public}s", dylibPath);
+        return NO;
+    }
+    int32_t r = reg(1200);
+    if (r != 0) {
+        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: XeEncVT_Register(1200) failed -> %d", (int)r);
+        return NO;
+    }
+    os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: Intel Xe VDEnc registered cleanly (%{public}s)", dylibPath);
+    return YES;
+}
+
+static BOOL try_init_x264(void) {
     Dl_info di;
-    if (!dladdr((const void *)try_init_x264, &di) || !di.dli_fname) return;
+    if (!dladdr((const void *)try_init_x264, &di) || !di.dli_fname) return NO;
     char dirbuf[1024], dylibPath[1200];
     strlcpy(dirbuf, di.dli_fname, sizeof(dirbuf));
     snprintf(dylibPath, sizeof(dylibPath), "%s/libx264_sidecar.dylib", dirname(dirbuf));
 
     if (!is_root_owned_safe(dylibPath)) {
-        if (encEnv && strcasecmp(encEnv, "x264") == 0) {
-            os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: libx264_sidecar.dylib not found/root-owned at %{public}s; falling back to VideoToolbox", dylibPath);
-        }
-        return;
+        return NO;
     }
 
     void *h = dlopen(dylibPath, RTLD_NOW | RTLD_LOCAL);
     if (!h) {
-        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: dlopen(%{public}s) failed: %{public}s; falling back to VideoToolbox", dylibPath, dlerror());
-        return;
+        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: dlopen(%{public}s) failed: %{public}s; falling back", dylibPath, dlerror());
+        return NO;
     }
 
     fn_x264_param_default_preset = dlsym(h, "x264_param_default_preset");
@@ -169,9 +215,42 @@ static void try_init_x264(void) {
         g_x264_handle = h;
         g_x264_ready = YES;
         os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: optional x264 acceleration active (build %d, %{public}s)", g_x264_build, dylibPath);
+        return YES;
     } else {
         dlclose(h);
-        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: incomplete x264 symbols in %{public}s; falling back to VideoToolbox", dylibPath);
+        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: incomplete x264 symbols in %{public}s; falling back", dylibPath);
+        return NO;
+    }
+}
+
+static void select_encoder_tier(void) {
+    const char *encEnv = getenv("SIDECARFIX_ENCODER");
+    if (encEnv && strcasecmp(encEnv, "vt") == 0) {
+        g_tier = XE_TIER_APPLE_VT;
+        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: SIDECARFIX_ENCODER=vt -> Apple VideoToolbox H.264");
+        return;
+    }
+    if (encEnv && strcasecmp(encEnv, "x264") == 0) {
+        if (try_init_x264()) {
+            g_tier = XE_TIER_X264;
+        } else {
+            g_tier = XE_TIER_APPLE_VT;
+            os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: x264 requested but unavailable -> Apple VideoToolbox H.264");
+        }
+        return;
+    }
+    if (try_init_xeenc()) {
+        if (encEnv && (strcasecmp(encEnv, "xe-hevc") == 0 || strcasecmp(encEnv, "hevc") == 0)) {
+            g_tier = XE_TIER_XE_HEVC;
+        } else {
+            g_tier = XE_TIER_XE_H264;
+        }
+        return;
+    }
+    if (try_init_x264()) {
+        g_tier = XE_TIER_X264;
+    } else {
+        g_tier = XE_TIER_APPLE_VT;
     }
 }
 
@@ -394,7 +473,36 @@ static const uint8_t *find_pattern_unique(const uint8_t *start, size_t len,
     return (hits == 1) ? hit : NULL;
 }
 
-static void patch_videoprocessing_eod(void) {
+static void patch_videoprocessing(BOOL allow_hevc) {
+    if (allow_hevc) {
+        uint8_t *vcp = (uint8_t *)dlsym(RTLD_DEFAULT, "VCPCompressionSessionCreate");
+        if (vcp) {
+            const uint8_t p1[] = {0x3d,0x31,0x63,0x76,0x68, 0x74,0x00, 0x3d,0x63,0x76,0x68,0x6f};
+            const uint8_t m1[] = {1,1,1,1,1, 1,0, 1,1,1,1,1};
+            int h1 = 0;
+            const uint8_t *hit1 = find_pattern_unique(vcp, 0x2000, p1, m1, sizeof(p1), &h1);
+            if (hit1) {
+                const uint8_t n2[2] = {0x90, 0x90};
+                BOOL ok = patch_mem((void *)(hit1 + 5), n2, 2);
+                os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: VCP gate patch +%td ok=%d", hit1 + 5 - vcp, (int)ok);
+            } else {
+                os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: VCP gate pattern not unique (hits=%d)", h1);
+            }
+
+            const uint8_t p2[] = {0xb9,0x70,0x76,0x74,0x66, 0x0f,0x44,0xc8, 0x89,0x8d,0x00,0x00,0xff,0xff};
+            const uint8_t m2[] = {1,1,1,1,1, 1,1,1, 1,1,0,0,1,1};
+            int h2 = 0;
+            const uint8_t *hit2 = find_pattern_unique(vcp, 0x2000, p2, m2, sizeof(p2), &h2);
+            if (hit2) {
+                const uint8_t n6[6] = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+                BOOL ok = patch_mem((void *)(hit2 + 8), n6, 6);
+                os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: VCP ftvp patch +%td ok=%d", hit2 + 8 - vcp, (int)ok);
+            } else {
+                os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: VCP ftvp pattern not unique (hits=%d)", h2);
+            }
+        }
+    }
+
     const void *vp_base = NULL;
     uint32_t vcnt = _dyld_image_count();
     for (uint32_t i = 0; i < vcnt; i++) {
@@ -433,6 +541,7 @@ static OSStatus (*g_orig_vtcscwo)(CFAllocatorRef, int32_t, int32_t, CMVideoCodec
                                   VTCompressionOutputCallback, void *, CFDictionaryRef,
                                   VTCompressionSessionRef *) = NULL;
 static OSStatus (*g_orig_vtset)(VTSessionRef, CFStringRef, CFTypeRef) = NULL;
+static OSStatus (*g_orig_vtsetprops)(VTSessionRef, CFDictionaryRef) = NULL;
 static OSStatus (*g_orig_vtenc)(VTCompressionSessionRef, CVImageBufferRef, CMTime, CMTime,
                                 CFDictionaryRef, void *, VTEncodeInfoFlags *) = NULL;
 static OSStatus (*g_orig_vtcomp)(VTCompressionSessionRef, CMTime) = NULL;
@@ -536,16 +645,75 @@ static CMSampleBufferRef sanitize_vt_h264_sbuf(CMSampleBufferRef sbuf) {
     return newSB;
 }
 
+static void shim_vt_hevc_cb(void *ref, void *srcRef, OSStatus st,
+                            VTEncodeInfoFlags flags, CMSampleBufferRef sbuf) {
+    VTCBWrap *w = (VTCBWrap *)ref;
+    static int hevc_log_cnt = 0;
+    int idx = __sync_fetch_and_add(&hevc_log_cnt, 1);
+    if (st == noErr && sbuf) {
+        CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sbuf);
+        size_t dl = 0;
+        char *dp = NULL;
+        if (bb && CMBlockBufferGetDataPointer(bb, 0, NULL, &dl, &dp) == noErr && dp) {
+            size_t off = 0;
+            int changed = 0, nnals = 0;
+            uint8_t first_t = 0;
+            while (off + 5 <= dl) {
+                uint32_t nl = ((uint8_t)dp[off] << 24) |
+                              ((uint8_t)dp[off + 1] << 16) |
+                              ((uint8_t)dp[off + 2] << 8) |
+                              (uint8_t)dp[off + 3];
+                if (nl == 0 || off + 4 + nl > dl) break;
+                uint8_t t = ((uint8_t)dp[off + 4] >> 1) & 0x3f;
+                if (nnals == 0) first_t = t;
+                nnals++;
+                if (t == 19) {
+                    dp[off + 4] = (char)(((uint8_t)dp[off + 4] & 0x81) | (20 << 1));
+                    changed++;
+                    if (nnals == 1) first_t = 20;
+                }
+                off += 4 + nl;
+            }
+            if (changed) {
+                CFArrayRef arr = CMSampleBufferGetSampleAttachmentsArray(sbuf, true);
+                if (arr && CFArrayGetCount(arr) > 0) {
+                    CFMutableDictionaryRef d = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(arr, 0);
+                    CFDictionaryRemoveValue(d, kCMSampleAttachmentKey_NotSync);
+                    CFDictionarySetValue(d, kCMSampleAttachmentKey_DependsOnOthers, kCFBooleanFalse);
+                    CFDictionarySetValue(d, CFSTR("HEVCSyncSampleNALUnitType"),
+                                         (__bridge CFNumberRef)@(20));
+                }
+            }
+            if (g_debug && idx < 10) {
+                os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: hevc_cb#%d len=%zu nnals=%d first_t=%u idr19->20=%d",
+                       idx, dl, nnals, (unsigned)first_t, changed);
+            }
+        }
+    } else if (g_debug && idx < 10) {
+        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: hevc_cb#%d ERR st=%d sbuf=%p", idx, (int)st, sbuf);
+    }
+    w->origCB(w->origRef, srcRef, st, flags, sbuf);
+}
+
 static void shim_vt_h264_cb(void *ref, void *srcRef, OSStatus st,
                             VTEncodeInfoFlags flags, CMSampleBufferRef sbuf) {
     VTCBWrap *w = (VTCBWrap *)ref;
+    static int h264_log_cnt = 0;
+    int idx = __sync_fetch_and_add(&h264_log_cnt, 1);
     if (st == noErr && sbuf) {
+        if (g_debug && idx < 10) {
+            CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sbuf);
+            size_t dl = bb ? CMBlockBufferGetDataLength(bb) : 0;
+            os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: h264_cb#%d len=%zu", idx, dl);
+        }
         CMSampleBufferRef fixed = sanitize_vt_h264_sbuf(sbuf);
         if (fixed) {
             w->origCB(w->origRef, srcRef, st, flags, fixed);
             CFRelease(fixed);
             return;
         }
+    } else if (g_debug && idx < 10) {
+        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: h264_cb#%d ERR st=%d sbuf=%p", idx, (int)st, sbuf);
     }
     w->origCB(w->origRef, srcRef, st, flags, sbuf);
 }
@@ -555,13 +723,55 @@ static OSStatus hook_VTCSCWO(CFAllocatorRef alloc, int32_t w, int32_t h,
                              CFDictionaryRef srcAttr, CFAllocatorRef compAlloc,
                              VTCompressionOutputCallback cb, void *refCon,
                              CFDictionaryRef opts, VTCompressionSessionRef *sessOut) {
-    /* VideoProcessing rewrites H.264 ('avc1') to legacy single-core FaceTime 'ftvc' (0x66747663).
-     * Redirect both 'ftvc' and 'avc1' to standard multi-threaded H.264 ('avc1'). */
-    if (codec == (CMVideoCodecType)0x66747663u || codec == kCMVideoCodecType_H264) {
-        NSDictionary *vtSpec = @{ @"EncoderID": @"com.apple.videotoolbox.videoencoder.h264" };
+    if (g_tier == XE_TIER_XE_HEVC && codec == kCMVideoCodecType_HEVC) {
+        CFMutableDictionaryRef mspec = encSpec
+            ? CFDictionaryCreateMutableCopy(NULL, 0, encSpec)
+            : CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+                                        &kCFTypeDictionaryValueCallBacks);
+        CFDictionarySetValue(mspec, CFSTR("EncoderID"), CFSTR("com.wtl.videoencoder.xe.hevc"));
         VTCompressionOutputCallback passCB = cb;
         void *passRef = refCon;
-        if (!g_x264_ready && cb) {
+        if (cb) {
+            VTCBWrap *wrap = (VTCBWrap *)calloc(1, sizeof(VTCBWrap));
+            if (wrap) {
+                wrap->origCB = cb;
+                wrap->origRef = refCon;
+                passCB = shim_vt_hevc_cb;
+                passRef = wrap;
+            }
+        }
+        OSStatus st = g_orig_vtcscwo(alloc, w, h, kCMVideoCodecType_HEVC, mspec,
+                                     srcAttr, compAlloc, passCB, passRef, opts, sessOut);
+        CFRelease(mspec);
+        if (st == 0 && sessOut && *sessOut) {
+            OSStatus (*setp)(VTSessionRef, CFStringRef, CFTypeRef) =
+                g_orig_vtset ? g_orig_vtset : VTSessionSetProperty;
+            OSStatus s0 = setp(*sessOut, kVTVideoEncoderSpecification_EnableLowLatencyRateControl, kCFBooleanTrue);
+            OSStatus s1 = setp(*sessOut, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+            OSStatus s2 = setp(*sessOut, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+            OSStatus s3 = setp(*sessOut, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
+            OSStatus s4 = setp(*sessOut, kVTCompressionPropertyKey_ReferenceBufferCount, (__bridge CFNumberRef)@(1));
+            OSStatus s5 = 0;
+            if (g_maxKeyInt > 0) {
+                s5 = setp(*sessOut, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(g_maxKeyInt));
+            }
+            os_log(OS_LOG_DEFAULT,
+                   "SidecarFix-Xe: XeEncVT HEVC session %dx%d LL=%d RT=%d AFR=%d Speed=%d refs1=%d keyint=%d(%d)",
+                   w, h, (int)s0, (int)s1, (int)s2, (int)s3, (int)s4, g_maxKeyInt, (int)s5);
+        }
+        return st;
+    }
+
+    /* VideoProcessing rewrites H.264 ('avc1') to legacy single-core FaceTime 'ftvc' (0x66747663).
+     * Redirect both 'ftvc' and 'avc1' to standard H.264 ('avc1') for XeEncVT, x264, or Apple VT. */
+    if (codec == (CMVideoCodecType)0x66747663u || codec == kCMVideoCodecType_H264) {
+        NSString *encId = (g_tier == XE_TIER_XE_H264 || g_tier == XE_TIER_XE_HEVC)
+            ? @"com.wtl.videoencoder.xe.avc"
+            : @"com.apple.videotoolbox.videoencoder.h264";
+        NSDictionary *vtSpec = @{ @"EncoderID": encId };
+        VTCompressionOutputCallback passCB = cb;
+        void *passRef = refCon;
+        if (g_tier != XE_TIER_X264 && cb) {
             VTCBWrap *wrap = (VTCBWrap *)calloc(1, sizeof(VTCBWrap));
             if (wrap) {
                 wrap->origCB = cb;
@@ -575,27 +785,42 @@ static OSStatus hook_VTCSCWO(CFAllocatorRef alloc, int32_t w, int32_t h,
                                      srcAttr, compAlloc, passCB, passRef, opts, sessOut);
         if (st == 0 && sessOut && *sessOut) {
             BOOL usedX264 = NO;
-            if (g_x264_ready && cb) {
+            if (g_tier == XE_TIER_X264 && g_x264_ready && cb) {
                 usedX264 = x264_ctx_attach(*sessOut, w, h, cb, refCon);
             }
             if (!usedX264) {
                 OSStatus (*setp)(VTSessionRef, CFStringRef, CFTypeRef) =
                     g_orig_vtset ? g_orig_vtset : VTSessionSetProperty;
-                int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
-                if (ncpu < 4) ncpu = 4;
-                if (ncpu > 16) ncpu = 16;
-                OSStatus s1 = setp(*sessOut, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
-                OSStatus s2 = setp(*sessOut, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-                OSStatus s3 = setp(*sessOut, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
-                OSStatus s4 = setp(*sessOut, CFSTR("NumberOfParallelCores"), (__bridge CFNumberRef)@(ncpu));
-                OSStatus s5 = setp(*sessOut, CFSTR("NumberOfSlices"), (__bridge CFNumberRef)@(4));
-                OSStatus s6 = setp(*sessOut, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CAVLC);
-                OSStatus s7 = setp(*sessOut, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel);
-                OSStatus s8 = setp(*sessOut, kVTCompressionPropertyKey_Quality, (__bridge CFNumberRef)@(0.42));
-                OSStatus s9 = setp(*sessOut, kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFNumberRef)@(0));
-                os_log(OS_LOG_DEFAULT,
-                       "SidecarFix-Xe: Apple VT H.264 baseline %dx%d cores=%d RT=%d AFR=%d Speed=%d C=%d S4=%d CAVLC=%d Base=%d Q=%d D0=%d",
-                       w, h, ncpu, (int)s1, (int)s2, (int)s3, (int)s4, (int)s5, (int)s6, (int)s7, (int)s8, (int)s9);
+                if (is_xe_tier()) {
+                    OSStatus s0 = setp(*sessOut, kVTVideoEncoderSpecification_EnableLowLatencyRateControl, kCFBooleanTrue);
+                    OSStatus s1 = setp(*sessOut, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+                    OSStatus s2 = setp(*sessOut, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+                    OSStatus s3 = setp(*sessOut, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
+                    OSStatus s4 = setp(*sessOut, kVTCompressionPropertyKey_ReferenceBufferCount, (__bridge CFNumberRef)@(1));
+                    OSStatus s5 = 0;
+                    if (g_maxKeyInt > 0) {
+                        s5 = setp(*sessOut, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(g_maxKeyInt));
+                    }
+                    os_log(OS_LOG_DEFAULT,
+                           "SidecarFix-Xe: XeEncVT H.264 session %dx%d LL=%d RT=%d AFR=%d Speed=%d refs1=%d keyint=%d(%d)",
+                           w, h, (int)s0, (int)s1, (int)s2, (int)s3, (int)s4, g_maxKeyInt, (int)s5);
+                } else {
+                    int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
+                    if (ncpu < 4) ncpu = 4;
+                    if (ncpu > 16) ncpu = 16;
+                    OSStatus s1 = setp(*sessOut, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+                    OSStatus s2 = setp(*sessOut, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+                    OSStatus s3 = setp(*sessOut, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
+                    OSStatus s4 = setp(*sessOut, CFSTR("NumberOfParallelCores"), (__bridge CFNumberRef)@(ncpu));
+                    OSStatus s5 = setp(*sessOut, CFSTR("NumberOfSlices"), (__bridge CFNumberRef)@(4));
+                    OSStatus s6 = setp(*sessOut, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CAVLC);
+                    OSStatus s7 = setp(*sessOut, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel);
+                    OSStatus s8 = setp(*sessOut, kVTCompressionPropertyKey_Quality, (__bridge CFNumberRef)@(0.42));
+                    OSStatus s9 = setp(*sessOut, kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFNumberRef)@(0));
+                    os_log(OS_LOG_DEFAULT,
+                           "SidecarFix-Xe: Apple VT H.264 baseline %dx%d cores=%d RT=%d AFR=%d Speed=%d C=%d S4=%d CAVLC=%d Base=%d Q=%d D0=%d",
+                           w, h, ncpu, (int)s1, (int)s2, (int)s3, (int)s4, (int)s5, (int)s6, (int)s7, (int)s8, (int)s9);
+                }
             }
         }
         return st;
@@ -603,31 +828,110 @@ static OSStatus hook_VTCSCWO(CFAllocatorRef alloc, int32_t w, int32_t h,
     return g_orig_vtcscwo(alloc, w, h, codec, encSpec, srcAttr, compAlloc, cb, refCon, opts, sessOut);
 }
 
-static OSStatus hook_VTSetProp(VTSessionRef sess, CFStringRef key, CFTypeRef val) {
-    if (!sess) return -12902;
-    if (key) {
-        if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering)) {
-            val = kCFBooleanFalse;
-        } else if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) {
-            val = kCFBooleanTrue;
-        } else if (CFEqual(key, kVTCompressionPropertyKey_ReferenceBufferCount)) {
-            val = (__bridge CFNumberRef)@(1);
-        } else if (!g_x264_ready && CFEqual(key, kVTCompressionPropertyKey_H264EntropyMode)) {
-            val = kVTH264EntropyMode_CAVLC;
-        } else if (!g_x264_ready && CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) {
-            /* Keep Quality-driven fast rate control in Tier 1 VT baseline so motion frames do not stall */
-            return 0;
+static int cap_xe_bitrate_bps(int br) {
+    if (br <= 0) return br;
+    if (g_maxBitrateBps > 0 && br > g_maxBitrateBps) return g_maxBitrateBps;
+    return br;
+}
+
+static CFTypeRef normalize_vt_prop(CFStringRef key, CFTypeRef val, BOOL *outSkip, BOOL *outRetain) {
+    *outSkip = NO;
+    *outRetain = NO;
+    if (!key) return val;
+    if (CFEqual(key, kVTCompressionPropertyKey_AllowFrameReordering)) {
+        return kCFBooleanFalse;
+    } else if (CFEqual(key, kVTCompressionPropertyKey_RealTime)) {
+        return kCFBooleanTrue;
+    } else if (CFEqual(key, kVTCompressionPropertyKey_ReferenceBufferCount)) {
+        return (__bridge CFNumberRef)@(1);
+    } else if (is_xe_tier() && g_maxKeyInt > 0 && CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) {
+        int req = [(__bridge NSNumber *)val isKindOfClass:[NSNumber class]] ? [(__bridge NSNumber *)val intValue] : 0;
+        if (req <= 0 || req > g_maxKeyInt) {
+            return (__bridge CFNumberRef)@(g_maxKeyInt);
+        }
+    } else if (g_tier == XE_TIER_APPLE_VT && CFEqual(key, kVTCompressionPropertyKey_H264EntropyMode)) {
+        return kVTH264EntropyMode_CAVLC;
+    } else if (g_tier == XE_TIER_APPLE_VT && CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) {
+        *outSkip = YES;
+        return val;
+    } else if (is_xe_tier() && g_maxBitrateBps > 0 && CFEqual(key, kVTCompressionPropertyKey_AverageBitRate)) {
+        int br = [(__bridge NSNumber *)val isKindOfClass:[NSNumber class]] ? [(__bridge NSNumber *)val intValue] : 0;
+        if (br > g_maxBitrateBps) {
+            int eff = cap_xe_bitrate_bps(br);
+            *outRetain = YES;
+            return CFNumberCreate(NULL, kCFNumberIntType, &eff);
+        }
+    } else if (is_xe_tier() && g_maxBitrateBps > 0 && CFEqual(key, kVTCompressionPropertyKey_DataRateLimits)) {
+        NSArray *arr = (__bridge NSArray *)val;
+        if ([arr isKindOfClass:[NSArray class]] && arr.count >= 2) {
+            NSMutableArray *scaled = [NSMutableArray arrayWithCapacity:arr.count];
+            for (NSUInteger i = 0; i + 1 < arr.count; i += 2) {
+                double bytes = [arr[i] isKindOfClass:[NSNumber class]] ? [arr[i] doubleValue] : 0.0;
+                double sec = [arr[i + 1] isKindOfClass:[NSNumber class]] ? [arr[i + 1] doubleValue] : 1.0;
+                if (bytes > 0.0 && sec > 0.0) {
+                    int bps = (int)(bytes * 8.0 / sec);
+                    int eff = cap_xe_bitrate_bps(bps);
+                    double eff_bytes = (double)eff * sec / 8.0;
+                    [scaled addObject:@((long long)llround(eff_bytes))];
+                    [scaled addObject:@(sec)];
+                } else {
+                    [scaled addObject:arr[i]];
+                    [scaled addObject:arr[i + 1]];
+                }
+            }
+            if (scaled.count > 0) {
+                *outRetain = YES;
+                return CFBridgingRetain(scaled);
+            }
         }
     }
-    OSStatus st = g_orig_vtset(sess, key, val);
-    if (g_debug && key) {
-        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: SetProp(%{public}s) -> %d",
-               [[(__bridge NSString *)key description] UTF8String], (int)st);
+    return val;
+}
+
+static OSStatus hook_VTSetProp(VTSessionRef sess, CFStringRef key, CFTypeRef val) {
+    if (!sess) return -12902;
+    BOOL skip = NO, owned = NO;
+    CFTypeRef nval = normalize_vt_prop(key, val, &skip, &owned);
+    if (skip) return 0;
+    OSStatus st = g_orig_vtset(sess, key, nval);
+    static int setp_log_cnt = 0;
+    if (g_debug && setp_log_cnt < 40 && key) {
+        setp_log_cnt++;
+        NSString *vdesc = nval ? [[(__bridge id)nval description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "] : @"nil";
+        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: SetProp(%{public}s = %{public}s) -> %d",
+               [[(__bridge NSString *)key description] UTF8String], [vdesc UTF8String], (int)st);
     }
-    /* Mask ftvc-private properties (such as CallerID) that standard H.264 VT does not implement */
+    if (owned && nval) CFRelease(nval);
+    /* Mask ftvc-private properties (such as CallerID) that standard VT/XeEncVT does not implement */
     if (st == -12900 || (st != 0 && key && CFEqual(key, kVTCompressionPropertyKey_ProfileLevel))) {
         return 0;
     }
+    return st;
+}
+
+static OSStatus hook_VTSetProps(VTSessionRef sess, CFDictionaryRef propDict) {
+    if (!sess || !propDict) return -12902;
+    CFMutableDictionaryRef mod = CFDictionaryCreateMutable(NULL, CFDictionaryGetCount(propDict),
+                                                         &kCFTypeDictionaryKeyCallBacks,
+                                                         &kCFTypeDictionaryValueCallBacks);
+    if (!mod) return g_orig_vtsetprops(sess, propDict);
+    NSDictionary *src = (__bridge NSDictionary *)propDict;
+    for (id rawKey in src) {
+        if (![rawKey isKindOfClass:[NSString class]]) {
+            CFDictionarySetValue(mod, (__bridge CFTypeRef)rawKey, (__bridge CFTypeRef)src[rawKey]);
+            continue;
+        }
+        CFStringRef k = (__bridge CFStringRef)rawKey;
+        CFTypeRef v = (__bridge CFTypeRef)src[rawKey];
+        BOOL skip = NO, owned = NO;
+        CFTypeRef nv = normalize_vt_prop(k, v, &skip, &owned);
+        if (!skip && nv) {
+            CFDictionarySetValue(mod, k, nv);
+        }
+        if (owned && nv) CFRelease(nv);
+    }
+    OSStatus st = g_orig_vtsetprops(sess, mod);
+    CFRelease(mod);
     return st;
 }
 
@@ -636,7 +940,25 @@ static OSStatus hook_VTEncodeFrame(VTCompressionSessionRef sess, CVImageBufferRe
                                    void *srcFrameRef, VTEncodeInfoFlags *infoOut) {
     X264SessionCtx *ctx = x264_ctx_lookup(sess);
     if (!ctx || !img) {
-        return g_orig_vtenc(sess, img, pts, dur, frameProps, srcFrameRef, infoOut);
+        CFMutableDictionaryRef modProps = NULL;
+        CFDictionaryRef passProps = frameProps;
+        if (frameProps && is_xe_tier()) {
+            CFTypeRef fk = CFDictionaryGetValue(frameProps, kVTEncodeFrameOptionKey_ForceKeyFrame);
+            if (fk && CFGetTypeID(fk) == CFNumberGetTypeID()) {
+                int v = 0;
+                CFNumberGetValue((CFNumberRef)fk, kCFNumberIntType, &v);
+                if (v != 0) {
+                    modProps = CFDictionaryCreateMutableCopy(NULL, 0, frameProps);
+                    if (modProps) {
+                        CFDictionarySetValue(modProps, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue);
+                        passProps = modProps;
+                    }
+                }
+            }
+        }
+        OSStatus st = g_orig_vtenc(sess, img, pts, dur, passProps, srcFrameRef, infoOut);
+        if (modProps) CFRelease(modProps);
+        return st;
     }
     OSType pf = CVPixelBufferGetPixelFormatType(img);
     if (pf != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange &&
@@ -652,9 +974,12 @@ static OSStatus hook_VTEncodeFrame(VTCompressionSessionRef sess, CVImageBufferRe
 
     if (infoOut) *infoOut = kVTEncodeInfo_Asynchronous;
     CVPixelBufferRetain(img);
+    IOSurfaceRef surf = CVPixelBufferGetIOSurface(img);
+    if (surf) IOSurfaceIncrementUseCount(surf);
 
     dispatch_async(ctx->queue, ^{
         if (!ctx->enc) {
+            if (surf) IOSurfaceDecrementUseCount(surf);
             CVPixelBufferRelease(img);
             return;
         }
@@ -678,6 +1003,7 @@ static OSStatus hook_VTEncodeFrame(VTCompressionSessionRef sess, CVImageBufferRe
         int nnal = 0;
         int encBytes = fn_x264_encoder_encode(ctx->enc, &nals, &nnal, &pic_in, &pic_out);
         CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+        if (surf) IOSurfaceDecrementUseCount(surf);
         CVPixelBufferRelease(img);
 
         if (encBytes <= 0 || !nals || nnal <= 0) {
@@ -992,9 +1318,32 @@ static Cpu420Pool *create_cpu420_pool(size_t w, size_t h) {
     return pool;
 }
 
+static void xe_wait_surface_ready(IOSurfaceRef surf) {
+    if (!surf) return;
+    static io_connect_t g_xe_conn = IO_OBJECT_NULL;
+    static int g_xe_wait_unsupported = 0;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
+        if (svc) {
+            io_connect_t conn = IO_OBJECT_NULL;
+            if (IOServiceOpen(svc, mach_task_self(), 0x58474452u /* 'XGDR' */, &conn) == KERN_SUCCESS) {
+                g_xe_conn = conn;
+            }
+            IOObjectRelease(svc);
+        }
+    });
+    if (g_xe_conn != IO_OBJECT_NULL && !g_xe_wait_unsupported) {
+        uint64_t sid = (uint64_t)IOSurfaceGetID(surf);
+        kern_return_t kr = IOConnectCallScalarMethod(g_xe_conn, 2, &sid, 1, NULL, NULL);
+        if (kr == kIOReturnUnsupported) g_xe_wait_unsupported = 1;
+    }
+}
+
 static void convert_bgra_to_420v(IOSurfaceRef src, IOSurfaceRef dst,
                                  double *outLockMs, double *outCscMs) {
     double tl0 = CFAbsoluteTimeGetCurrent();
+    xe_wait_surface_ready(src);
     IOSurfaceLock(src, kIOSurfaceLockReadOnly, NULL);
     double lockMs = (CFAbsoluteTimeGetCurrent() - tl0) * 1000.0;
     IOSurfaceLock(dst, 0, NULL);
@@ -1130,7 +1479,7 @@ static CGDisplayStreamRef hook_CGDS_DQ(CGDirectDisplayID disp, size_t w, size_t 
                        csc_max,
                        rate_st0 > 0 ? (h_sum / rate_st0) : 0.0,
                        gap_cnt > 0 ? (gap_sum / gap_cnt) : 0.0,
-                       gap_max, g_x264_ready ? "x264" : "apple-vt");
+                       gap_max, tier_name(g_tier));
             }
             rate_t0 = now;
             rate_st0 = 0; rate_st1 = 0; gap_cnt = 0;
@@ -1143,11 +1492,20 @@ static CGDisplayStreamRef hook_CGDS_DQ(CGDirectDisplayID disp, size_t w, size_t 
     os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: CGDisplayStream disp=%u %zux%zu fmt=0x%x cpu420=%d qd=%d->%d mft=%.4f tier=%{public}s -> %p",
            disp, w, h, (unsigned)fmt, (int)(cpuPool != NULL), inQD,
            [mp[qdKey] isKindOfClass:[NSNumber class]] ? [mp[qdKey] intValue] : -1,
-           inMFT, g_x264_ready ? "x264" : "apple-vt", ds);
+           inMFT, tier_name(g_tier), ds);
     return ds;
 }
 
-/* ---------------- AVConference H.264 (Payload 123, 1-tile, 60 fps) negotiation ---------------- */
+/* ---------------- AVConference negotiation (1-tile, 60 fps, H.264 / HEVC) ---------------- */
+
+static BOOL yes_imp(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return YES;
+}
+static BOOL yes_mode_imp(id self, SEL _cmd, NSInteger mode) {
+    (void)self; (void)_cmd; (void)mode;
+    return YES;
+}
 
 static BOOL no_imp(id self, SEL _cmd) {
     (void)self; (void)_cmd;
@@ -1178,7 +1536,7 @@ static NSString *sanitize_h264_fls(NSString *fls) {
     if (![fls isKindOfClass:[NSString class]]) return fls;
     /* Strip LTR; so AVConference does not expect ftvc-private RequireAcknowledgementToken LTR acks */
     NSString *s = [fls stringByReplacingOccurrencesOfString:@"LTR;" withString:@""];
-    if (!g_x264_ready) {
+    if (g_tier == XE_TIER_APPLE_VT) {
         s = [s stringByReplacingOccurrencesOfString:@"CABAC;" withString:@""];
     }
     return s;
@@ -1228,6 +1586,41 @@ static BOOL hook_sr_mac(id self, SEL _cmd) {
     return ok;
 }
 
+static BOOL nvmtl_dgpu_wants(const char *procName) {
+    const char *forceXe = getenv("SIDECARFIX_FORCE_XE");
+    if (forceXe && strcmp(forceXe, "1") == 0) return NO;
+    const char *gpu = getenv("NVMTL_GPU");
+    if (gpu && *gpu) {
+        if (!strcasecmp(gpu, "intel") || !strcasecmp(gpu, "xe") ||
+            !strcasecmp(gpu, "8086") || !strcasecmp(gpu, "igpu")) {
+            return NO;
+        }
+        if (!strcasecmp(gpu, "nvidia") || !strcasecmp(gpu, "nv") ||
+            !strcasecmp(gpu, "10de") || !strcasecmp(gpu, "dgpu")) {
+            return YES;
+        }
+    }
+    FILE *f = fopen("/Library/GPUBundles/nvmtl-dgpu.txt", "r");
+    if (!f) return NO;
+    char line[256];
+    BOOL match = NO;
+    while (fgets(line, sizeof line, f)) {
+        char *nl = strpbrk(line, "\r\n");
+        if (nl) *nl = 0;
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (!*s || *s == '#') continue;
+        size_t len = strlen(s);
+        while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t')) s[--len] = 0;
+        if (!strcmp(s, "*") || (procName && !strcmp(s, procName))) {
+            match = YES;
+            break;
+        }
+    }
+    fclose(f);
+    return match;
+}
+
 __attribute__((constructor))
 static void xe_shim_init(void) {
     const char *dis = getenv("SIDECARFIX_DISABLE");
@@ -1241,6 +1634,11 @@ static void xe_shim_init(void) {
         return;
     }
 
+    if (nvmtl_dgpu_wants(pn)) {
+        os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: yielding to NVMTL/SidecarFix-NV for %{public}s", pn);
+        return;
+    }
+
     /* Prevent SidecarFix-NV from double-hooking if NVMTLDriver also initializes in this process */
     setenv("SIDECARFIX_DISABLE", "1", 1);
 
@@ -1248,8 +1646,18 @@ static void xe_shim_init(void) {
     g_use_avx2_csc = !(mode && strcmp(mode, "native420") == 0);
     const char *dbg = getenv("SIDECARFIX_DEBUG");
     g_debug = (dbg && strcmp(dbg, "1") == 0);
+    const char *ki = getenv("SIDECARFIX_MAX_KEYINT");
+    if (ki && ki[0]) {
+        int v = atoi(ki);
+        g_maxKeyInt = (v >= 0) ? v : 90;
+    }
+    const char *mb = getenv("SIDECARFIX_MAX_BITRATE");
+    if (mb && mb[0]) {
+        int v = atoi(mb);
+        if (v > 0) g_maxBitrateBps = v;
+    }
 
-    try_init_x264();
+    select_encoder_tier();
 
     void *p1 = dlsym(RTLD_DEFAULT, "VTCompressionSessionCreateWithOptions");
     const uint8_t exp1[20] = {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x81,0xec,0x78,0x01,0x00,0x00};
@@ -1259,17 +1667,24 @@ static void xe_shim_init(void) {
     const uint8_t exp2[15] = {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x53,0x50,0x48,0x85,0xff,0x74,0x39};
     g_orig_vtset = make_inline_hook("VTSessionSetProperty", p2, exp2, 15, hook_VTSetProp, 13, 2);
 
-    if (g_x264_ready) {
+    void *p2b = dlsym(RTLD_DEFAULT, "VTSessionSetProperties");
+    const uint8_t exp2b[14] = {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x54,0x53,0x48,0x85,0xff};
+    g_orig_vtsetprops = make_inline_hook("VTSessionSetProperties", p2b, exp2b, 14, hook_VTSetProps, -1, 0);
+
+    if ((g_tier == XE_TIER_X264 && g_x264_ready) || is_xe_tier()) {
         void *pEnc = dlsym(RTLD_DEFAULT, "VTCompressionSessionEncodeFrame");
         const uint8_t expEnc[17] = {0x55,0x48,0x89,0xe5,0x41,0x57,0x41,0x56,0x41,0x55,0x41,0x54,0x53,0x48,0x83,0xec,0x48};
         g_orig_vtenc = make_inline_hook("VTCompressionSessionEncodeFrame", pEnc, expEnc, 17, hook_VTEncodeFrame, -1, 0);
+    }
 
+    if (g_tier == XE_TIER_X264 && g_x264_ready) {
         void *pComp = dlsym(RTLD_DEFAULT, "VTCompressionSessionCompleteFrames");
         const uint8_t expComp[17] = {0x55,0x48,0x89,0xe5,0x53,0x48,0x83,0xec,0x78,0x48,0xc7,0x45,0xf0,0x00,0x00,0x00,0x00};
         g_orig_vtcomp = make_inline_hook("VTCompressionSessionCompleteFrames", pComp, expComp, 17, hook_VTCompleteFrames, -1, 0);
 
         if (!g_orig_vtenc) {
             g_x264_ready = NO;
+            g_tier = XE_TIER_APPLE_VT;
             os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: VTCompressionSessionEncodeFrame hook unavailable; falling back to Apple VT H.264");
         }
     }
@@ -1280,26 +1695,30 @@ static void xe_shim_init(void) {
 
     dlopen("/System/Library/PrivateFrameworks/AVConference.framework/AVConference", RTLD_LAZY | RTLD_GLOBAL);
     dlopen("/System/Library/PrivateFrameworks/VideoProcessing.framework/VideoProcessing", RTLD_LAZY | RTLD_GLOBAL);
-    patch_videoprocessing_eod();
 
-    /* Ensure both SidecarDisplayAgent and avconferenced negotiate 1-tile 60fps H.264 (Payload 123) */
+    BOOL hevcEnabled = (g_tier == XE_TIER_XE_HEVC);
+    patch_videoprocessing(hevcEnabled);
+
+    /* Ensure SidecarDisplayAgent and avconferenced negotiate 1-tile 60fps (HEVC if Xe HEVC active, else H.264) */
     const char *clsNames[] = {"VCHardwareSettings", "VCHardwareSettingsMac", "VCModeSpecificHardwareSettings"};
     const char *boolSels[] = {
         "vcpSupportsHEVCEncoder", "supportVCPEncoderHEVC", "isHEVCEncodeSupported",
         "canDoHEVC", "supportHEVC", "supportsHEVCEncoding"
     };
+    IMP hevcImp = (IMP)(hevcEnabled ? yes_imp : no_imp);
+    IMP hevcModeImp = (IMP)(hevcEnabled ? yes_mode_imp : no_mode_imp);
     for (int ci = 0; ci < 3; ci++) {
         Class C = NSClassFromString(@(clsNames[ci]));
         if (!C) continue;
         for (int si = 0; si < 6; si++) {
             SEL s = sel_registerName(boolSels[si]);
             Method m = class_getInstanceMethod(C, s);
-            if (m) method_setImplementation(m, (IMP)no_imp);
+            if (m) method_setImplementation(m, hevcImp);
             Method cm = class_getClassMethod(C, s);
-            if (cm) method_setImplementation(cm, (IMP)no_imp);
+            if (cm) method_setImplementation(cm, hevcImp);
         }
         Method mm = class_getInstanceMethod(C, sel_registerName("isHEVCEncodeSupportedForHardwareSettingsMode:"));
-        if (mm) method_setImplementation(mm, (IMP)no_mode_imp);
+        if (mm) method_setImplementation(mm, hevcModeImp);
     }
 
     Class cBase = NSClassFromString(@"VCHardwareSettings");
@@ -1321,12 +1740,14 @@ static void xe_shim_init(void) {
         Method m5 = class_getClassMethod(cRule, @selector(tilesPerFrame));
         if (m5) method_setImplementation(m5, (IMP)one_u32);
     }
-    Class cRuleMac = NSClassFromString(@"VCVideoRuleCollectionsScreenSecondaryMac");
-    if (cRuleMac) {
-        Method mi = class_getInstanceMethod(cRuleMac, sel_registerName("initSupportedPayloads"));
-        if (mi) g_orig_isp_mac = method_setImplementation(mi, (IMP)hook_isp_mac);
-        Method ms = class_getInstanceMethod(cRuleMac, sel_registerName("setupRules"));
-        if (ms) g_orig_sr_mac = method_setImplementation(ms, (IMP)hook_sr_mac);
+    if (!hevcEnabled) {
+        Class cRuleMac = NSClassFromString(@"VCVideoRuleCollectionsScreenSecondaryMac");
+        if (cRuleMac) {
+            Method mi = class_getInstanceMethod(cRuleMac, sel_registerName("initSupportedPayloads"));
+            if (mi) g_orig_isp_mac = method_setImplementation(mi, (IMP)hook_isp_mac);
+            Method ms = class_getInstanceMethod(cRuleMac, sel_registerName("setupRules"));
+            if (ms) g_orig_sr_mac = method_setImplementation(ms, (IMP)hook_sr_mac);
+        }
     }
     Class cNeg = NSClassFromString(@"AVCMediaStreamNegotiatorSettings");
     if (cNeg) {
@@ -1334,8 +1755,10 @@ static void xe_shim_init(void) {
         if (m6) method_setImplementation(m6, (IMP)one_u32);
         Method ml = class_getInstanceMethod(cNeg, sel_registerName("ltrpEnabled"));
         if (ml) method_setImplementation(ml, (IMP)no_imp);
-        Method mf = class_getInstanceMethod(cNeg, sel_registerName("featureListString"));
-        if (mf) g_orig_fls_base = method_setImplementation(mf, (IMP)hook_fls_base);
+        if (!hevcEnabled) {
+            Method mf = class_getInstanceMethod(cNeg, sel_registerName("featureListString"));
+            if (mf) g_orig_fls_base = method_setImplementation(mf, (IMP)hook_fls_base);
+        }
     }
     Class cVcfg = NSClassFromString(@"AVCVideoStreamConfig");
     if (cVcfg) {
@@ -1344,5 +1767,5 @@ static void xe_shim_init(void) {
     }
 
     os_log(OS_LOG_DEFAULT, "SidecarFix-Xe: ready in %{public}s (tier=%{public}s avx2_420v=%d 1-tile debug=%d)",
-           pn, g_x264_ready ? "x264" : "apple-vt", (int)g_use_avx2_csc, (int)g_debug);
+           pn, tier_name(g_tier), (int)g_use_avx2_csc, (int)g_debug);
 }

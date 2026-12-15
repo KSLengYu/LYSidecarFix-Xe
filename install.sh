@@ -42,7 +42,7 @@ trap 'rm -f "$BUILD_TMP"' EXIT
 clang -O3 -mavx2 -arch x86_64 -fobjc-arc -Wall -Wextra -Werror \
     -Wno-undeclared-selector -dynamiclib \
     -framework Foundation -framework VideoToolbox -framework CoreMedia \
-    -framework CoreVideo -framework CoreGraphics -framework IOSurface \
+    -framework CoreVideo -framework CoreGraphics -framework IOSurface -framework IOKit \
     -install_name "$DEST" \
     "$SCRIPT_DIR/src/sidecar_xe_shim.m" \
     -o "$BUILD_TMP"
@@ -95,6 +95,10 @@ launchctl bootstrap system "$PLIST_DST"
 /usr/sbin/sysctl -w debug.nvaccel_pageoff_unlocked_wait=1 >/dev/null 2>&1 || true
 
 killall -9 avconferenced SidecarDisplayAgent 2>/dev/null || true
+
+if [ -f "$BUNDLE_MACOS/libxeencvt.dylib" ]; then
+    TIER_MSG="Hardware XeEncVT H.264 active (libxeencvt.dylib present); $TIER_MSG"
+fi
 
 echo "SidecarFix-Xe installed successfully."
 echo "Installed libxevencvt.dylib sha256: $(shasum -a 256 "$DEST" | cut -c1-16)"

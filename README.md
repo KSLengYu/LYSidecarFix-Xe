@@ -4,7 +4,7 @@
 
 User-space Apple Sidecar fix for x86_64 macOS laptops running Intel Xe graphics via [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) (`XeMTLDriver.bundle`).
 
-> Note: The underlying [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) driver this shim depends on does not have full/stable Sidecar support yet (see Limitations).
+> Note: Wired Sidecar runs on Intel Xe `XeEncVT` H.264 via [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx); wireless Sidecar on the Intel Xe hardware-encode path still has brief stutters during sustained fast window drags (unresolved, see Limitations).
 
 ## Dual-Tier Encoding (Top Note)
 
@@ -69,7 +69,7 @@ Evaluated in `avconferenced`, `SidecarDisplayAgent`, and `vcp*`:
 
 ## Limitations
 
-- The underlying [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) driver it depends on is not fully ready for Sidecar yet: `XeGfx.kext` lacks a VDBOX media encoder, continuous dragging stutters on the current iGPU Sidecar path, and encoding here runs on CPU.
+- Wireless Sidecar on the Intel Xe hardware-encode (`XeEncVT` / [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx)) path still hits occasional brief stutters during sustained fast window drags (unresolved).
 - Streams H.264 `4:2:0` (`420v`), not `4:4:4`. Saturated red/blue 1 px text edges are softer than HEVC `444f` in [SidecarFix-NV](https://github.com/KSLengYu/SidecarFix-NV).
 - Without `libx264`, sustained full-screen window dragging at `2420 × 1668` drops to ~32.2 fps on Core Ultra 7 255HX.
 - `VideoToolbox`, `VideoProcessing`, and `CoreGraphics` inline prologues/signatures are checked before patching (verified on macOS 26.7.3 `25G342`); if a future macOS build changes them, those hooks log a mismatch and skip patching instead of crashing.
