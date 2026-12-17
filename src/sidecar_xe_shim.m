@@ -49,8 +49,8 @@ typedef enum {
 static SidecarTier g_tier = XE_TIER_APPLE_VT;
 static BOOL g_use_avx2_csc = YES;
 static BOOL g_debug = NO;
-static int g_maxKeyInt = 90;
-static int g_maxBitrateBps = 0;
+static int g_maxKeyInt = 0;
+static int g_maxBitrateBps = 22000000;
 
 static const char *tier_name(SidecarTier t) {
     switch (t) {
@@ -751,6 +751,7 @@ static OSStatus hook_VTCSCWO(CFAllocatorRef alloc, int32_t w, int32_t h,
             OSStatus s2 = setp(*sessOut, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
             OSStatus s3 = setp(*sessOut, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
             OSStatus s4 = setp(*sessOut, kVTCompressionPropertyKey_ReferenceBufferCount, (__bridge CFNumberRef)@(1));
+            (void)setp(*sessOut, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(60));
             OSStatus s5 = 0;
             if (g_maxKeyInt > 0) {
                 s5 = setp(*sessOut, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(g_maxKeyInt));
@@ -797,6 +798,7 @@ static OSStatus hook_VTCSCWO(CFAllocatorRef alloc, int32_t w, int32_t h,
                     OSStatus s2 = setp(*sessOut, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
                     OSStatus s3 = setp(*sessOut, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
                     OSStatus s4 = setp(*sessOut, kVTCompressionPropertyKey_ReferenceBufferCount, (__bridge CFNumberRef)@(1));
+                    (void)setp(*sessOut, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(60));
                     OSStatus s5 = 0;
                     if (g_maxKeyInt > 0) {
                         s5 = setp(*sessOut, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(g_maxKeyInt));
@@ -844,10 +846,17 @@ static CFTypeRef normalize_vt_prop(CFStringRef key, CFTypeRef val, BOOL *outSkip
         return kCFBooleanTrue;
     } else if (CFEqual(key, kVTCompressionPropertyKey_ReferenceBufferCount)) {
         return (__bridge CFNumberRef)@(1);
-    } else if (is_xe_tier() && g_maxKeyInt > 0 && CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) {
-        int req = [(__bridge NSNumber *)val isKindOfClass:[NSNumber class]] ? [(__bridge NSNumber *)val intValue] : 0;
-        if (req <= 0 || req > g_maxKeyInt) {
-            return (__bridge CFNumberRef)@(g_maxKeyInt);
+    } else if (is_xe_tier() && (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval) ||
+                                CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration))) {
+        if (g_maxKeyInt == 0) {
+            *outSkip = YES;
+            return val;
+        }
+        if (CFEqual(key, kVTCompressionPropertyKey_MaxKeyFrameInterval)) {
+            int req = [(__bridge NSNumber *)val isKindOfClass:[NSNumber class]] ? [(__bridge NSNumber *)val intValue] : 0;
+            if (req <= 0 || req > g_maxKeyInt) {
+                return (__bridge CFNumberRef)@(g_maxKeyInt);
+            }
         }
     } else if (g_tier == XE_TIER_APPLE_VT && CFEqual(key, kVTCompressionPropertyKey_H264EntropyMode)) {
         return kVTH264EntropyMode_CAVLC;
@@ -1322,6 +1331,7 @@ static void xe_wait_surface_ready(IOSurfaceRef surf) {
     if (!surf) return;
     static io_connect_t g_xe_conn = IO_OBJECT_NULL;
     static int g_xe_wait_unsupported = 0;
+    static uint32_t g_xe_wait_sel = 5;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
@@ -1335,7 +1345,11 @@ static void xe_wait_surface_ready(IOSurfaceRef surf) {
     });
     if (g_xe_conn != IO_OBJECT_NULL && !g_xe_wait_unsupported) {
         uint64_t sid = (uint64_t)IOSurfaceGetID(surf);
-        kern_return_t kr = IOConnectCallScalarMethod(g_xe_conn, 2, &sid, 1, NULL, NULL);
+        kern_return_t kr = IOConnectCallScalarMethod(g_xe_conn, g_xe_wait_sel, &sid, 1, NULL, NULL);
+        if (kr == kIOReturnUnsupported && g_xe_wait_sel == 5) {
+            g_xe_wait_sel = 2;
+            kr = IOConnectCallScalarMethod(g_xe_conn, g_xe_wait_sel, &sid, 1, NULL, NULL);
+        }
         if (kr == kIOReturnUnsupported) g_xe_wait_unsupported = 1;
     }
 }
@@ -1649,12 +1663,12 @@ static void xe_shim_init(void) {
     const char *ki = getenv("SIDECARFIX_MAX_KEYINT");
     if (ki && ki[0]) {
         int v = atoi(ki);
-        g_maxKeyInt = (v >= 0) ? v : 90;
+        g_maxKeyInt = (v >= 0) ? v : 0;
     }
     const char *mb = getenv("SIDECARFIX_MAX_BITRATE");
     if (mb && mb[0]) {
         int v = atoi(mb);
-        if (v > 0) g_maxBitrateBps = v;
+        g_maxBitrateBps = (v >= 0) ? v : 22000000;
     }
 
     select_encoder_tier();

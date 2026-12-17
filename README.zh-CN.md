@@ -4,7 +4,7 @@
 
 面向 [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx)（`XeMTLDriver.bundle`）Intel Xe 核显黑苹果笔记本的用户态随航（Sidecar）修复组件。
 
-> 说明：搭配 [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) 的 `XeEncVT` H.264 硬编与 `XGDR` 表面同步已可在有线随航下工作；无线随航在 Xe 核显硬编端持续快速拖窗时仍有偶发卡顿（未解决，见下方局限说明）。
+> 搭配 [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) 的 `XeEncVT` H.264 硬编（`tier=xe-h264`）与 `XGDR` 表面同步下，有线与无线随航均实测稳定：`CGDS_RATE` ~55 fps，`Enc_time 8-10 ms`，`drop_fps=0.00`，`Uplink PLR=0.00%`，`RTT 4-5 ms`。
 
 ## 编码档位
 
@@ -19,14 +19,14 @@
 ## 做了什么
 
 - 由 `XeMTLDriver` 在 `avconferenced`、`SidecarDisplayAgent` 与 `vcp*` 进程启动时自动加载 **libxevencvt.dylib**，不改 OpenCore / EFI。
-- 拦截 `CGDisplayStream` 强制按原生 `BGRA`（`0x42475241`）抓屏绕开 `WindowServer` 的 Metal YUV 转换卡顿，并在锁源表面前通过 `NMXAccel` `'XGDR'` selector `2` 等待核显渲染完成，再用 16 分带 AVX2 BT.709 写入 12 槽 `420v` 环形池（`2420 × 1668` 单帧转换约 1.3 ms）。
+- 拦截 `CGDisplayStream` 强制按原生 `BGRA`（`0x42475241`）抓屏绕开 `WindowServer` 的 Metal YUV 转换卡顿，并在锁源表面前通过 `NMXAccel` `'XGDR'` selector `5`（回退 selector `2`）等待核显渲染完成，再用 16 分带 AVX2 BT.709 写入 12 槽 `420v` 环形池（`2420 × 1668` 单帧转换约 1.3 ms）。
 - 强制 `AVConference` 协商为单分块（1-tile）60 fps；非 `xe-hevc` 档位下剔除 RTP Payload 100（HEVC）。
 - 在 Xe + NVIDIA 混合双显机型上通过 **com.sidecarfix-xe.sysctl.plist** 自动开启 `debug.nvaccel_pageoff_unlocked_wait=1`。若 `nvmtl-dgpu.txt` 未将随航进程划给独显（或独显处于 `0W D3cold`），自动走核显/CPU 随航而不唤醒独显。
 
 ## 环境要求
 
 - 支持 AVX2（`hw.optional.avx2_0 = 1`）的 x86_64 macOS，已安装 Xcode Command Line Tools（`clang`）。
-- 若要启用 `XeEncVT` 硬件编码与 `'XGDR'` 消费端表面等待，需安装 [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) `main` 分支 **c00630c** 及以上版本（`XeMTLDriver.bundle`、`libxeencvt.dylib` 与 `XeGfxAccel.kext`）。在未带 `GT1` 媒体驱动与 `'XGDR'` selector `2` 的 **v0.5** 上会自动退回 `x264` 或 `apple-vt`（无消费端等待同步）。
+- 若要启用 `XeEncVT` 硬件编码与 `'XGDR'` 消费端表面等待，需安装 [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) `main` 分支 **c00630c** 及以上版本（`XeMTLDriver.bundle`、`libxeencvt.dylib` 与 `XeGfxAccel.kext`）。在未带 `GT1` 媒体驱动与 `'XGDR'` selector `5`/`2` 的 **v0.5** 上会自动退回 `x264` 或 `apple-vt`（无消费端等待同步）。
 - iPad 随航可通过 USB 或 AWDL 无线正常配对。
 
 ## 安装与卸载
@@ -62,8 +62,8 @@ sudo ./uninstall.sh
 | 变量 | 作用 |
 | :--- | :--- |
 | `SIDECARFIX_ENCODER` | 指定编码档位：`xe-h264`（存在 **libxeencvt.dylib** 时默认）、`xe-hevc` / `hevc`、`x264` 或 `vt` |
-| `SIDECARFIX_MAX_KEYINT` | 覆盖 `XeEncVT` 最大关键帧间隔（帧数，默认 `90`；设为 `0` 关闭周期关键帧） |
-| `SIDECARFIX_MAX_BITRATE` | 上限控制传给 `VTCompressionSession` 的目标码率与速率限制（bps，默认 `0` 不限） |
+| `SIDECARFIX_MAX_KEYINT` | 覆盖 `XeEncVT` 最大关键帧间隔（帧数，默认 `0` 关闭周期关键帧；设为 `> 0` 启用） |
+| `SIDECARFIX_MAX_BITRATE` | 上限控制传给 `VTCompressionSession` 的目标码率与速率限制（bps，默认 `22000000`；设为 `0` 不限） |
 | `SIDECARFIX_MODE=native420` | 关闭 AVX2 `BGRA -> 420v` 转换，维持系统原样 `420v` 采集 |
 | `SIDECARFIX_DEBUG=1` | 在 `os_log` 输出 `CGDS_RATE` 采集帧率、等待耗时与 AVX2 转换耗时 |
 | `SIDECARFIX_FORCE_XE=1` | 双显机型上忽略 **nvmtl-dgpu.txt**，强制使用 `SidecarFix-Xe` |
@@ -71,7 +71,6 @@ sudo ./uninstall.sh
 
 ## 局限
 
-- 无线随航在 [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) Xe 核显硬编（`XeEncVT`）端持续快速拖窗时仍有偶发短暂卡顿，未修。
 - 当前传输格式为 `4:2:0`（`420v`），不支持 `4:4:4`，红底蓝字等高饱和度 1 px 彩边锐度不如 [SidecarFix-NV](https://github.com/KSLengYu/SidecarFix-NV) 的 HEVC `444f`。
 - 仅在 `XeEncVT` 不可用且未安装 `libx264` 退回 `apple-vt` 时，Core Ultra 7 255HX 在 `2420 × 1668` 下连续全屏拖动大窗口的帧率约为 32.2 fps。
 - `VideoToolbox`、`VideoProcessing` 与 `CoreGraphics` 入口在打补丁前会校验特征字节（已在 macOS 26.7.3 `25G342` 验证）；若后续系统更新改动了函数指令，对应 Hook 会跳过而不把进程打崩。

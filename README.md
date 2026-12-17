@@ -4,7 +4,7 @@
 
 User-space Apple Sidecar fix for x86_64 macOS laptops running Intel Xe graphics via [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) (`XeMTLDriver.bundle`).
 
-> Note: Wired Sidecar runs on Intel Xe `XeEncVT` H.264 via [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx); wireless Sidecar on the Intel Xe hardware-encode path still has brief stutters during sustained fast window drags (unresolved, see Limitations).
+> Both wired and wireless Sidecar run on Intel Xe `XeEncVT` H.264 (`tier=xe-h264`) via [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx): `CGDS_RATE` ~55 fps, `Enc_time 8-10 ms`, `drop_fps=0.00`, `Uplink PLR=0.00%`, `RTT 4-5 ms`.
 
 ## Encoder Tiers
 
@@ -19,14 +19,14 @@ No GPL code is bundled in this repository.
 ## What It Changes
 
 - Autoloads **libxevencvt.dylib** from `XeMTLDriver` inside `avconferenced`, `SidecarDisplayAgent`, and `vcp*` without touching OpenCore.
-- Forces `CGDisplayStream` to capture raw `BGRA` (`0x42475241`) to skip `WindowServer` Metal YUV shader stalls, waits for Intel Xe GPU completion via `NMXAccel` `'XGDR'` selector `2` before locking the source surface, and converts `BGRA -> 420v` on CPU via 16-band AVX2 into a 12-slot `IOSurface` ring (~1.3 ms/frame at `2420 × 1668`).
+- Forces `CGDisplayStream` to capture raw `BGRA` (`0x42475241`) to skip `WindowServer` Metal YUV shader stalls, waits for Intel Xe GPU completion via `NMXAccel` `'XGDR'` selector `5` (with selector `2` fallback) before locking the source surface, and converts `BGRA -> 420v` on CPU via 16-band AVX2 into a 12-slot `IOSurface` ring (~1.3 ms/frame at `2420 × 1668`).
 - Forces 1-tile 60 fps negotiation in `AVConference`, stripping RTP Payload 100 (HEVC) unless `xe-hevc` is active.
 - Installs **com.sidecarfix-xe.sysctl.plist** to set `debug.nvaccel_pageoff_unlocked_wait=1` on hybrid Xe + NVIDIA machines.
 
 ## Requirements
 
 - macOS x86_64 with AVX2 (`hw.optional.avx2_0 = 1`) and Xcode Command Line Tools (`clang`).
-- For hardware encoding (`xe-h264` / `xe-hevc`) and `'XGDR'` consumer surface wait: [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) `main` commit **c00630c** or later (`XeMTLDriver.bundle`, `libxeencvt.dylib`, and `XeGfxAccel.kext`). On **v0.5** without `GT1` media / `'XGDR'` selector `2`, it falls back to `x264` or `apple-vt` without consumer-side surface sync.
+- For hardware encoding (`xe-h264` / `xe-hevc`) and `'XGDR'` consumer surface wait: [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) `main` commit **c00630c** or later (`XeMTLDriver.bundle`, `libxeencvt.dylib`, and `XeGfxAccel.kext`). On **v0.5** without `GT1` media / `'XGDR'` selector `5`/`2`, it falls back to `x264` or `apple-vt` without consumer-side surface sync.
 - Working iPad Sidecar pairing over USB or AWDL Wi-Fi.
 
 ## Install
@@ -62,8 +62,8 @@ Evaluated in `avconferenced`, `SidecarDisplayAgent`, and `vcp*`:
 | Variable | Effect |
 | :--- | :--- |
 | `SIDECARFIX_ENCODER` | Encoder tier: `xe-h264` (default when `libxeencvt.dylib` loads), `xe-hevc` / `hevc`, `x264`, or `vt` |
-| `SIDECARFIX_MAX_KEYINT` | Max keyframe interval in frames for `XeEncVT` (`90` by default; `0` disables periodic keyframes) |
-| `SIDECARFIX_MAX_BITRATE` | Cap target bitrate and `DataRateLimits` passed to `VTCompressionSession` in bps (`0` uncapped by default) |
+| `SIDECARFIX_MAX_KEYINT` | Max keyframe interval in frames for `XeEncVT` (`0` by default, disables periodic keyframes; set `> 0` to override) |
+| `SIDECARFIX_MAX_BITRATE` | Cap target bitrate and `DataRateLimits` passed to `VTCompressionSession` in bps (`22000000` by default; `0` uncapped) |
 | `SIDECARFIX_MODE=native420` | Disable AVX2 `BGRA -> 420v` conversion and keep default `420v` capture |
 | `SIDECARFIX_DEBUG=1` | Print `CGDS_RATE` capture, wait, and conversion timings via `os_log` |
 | `SIDECARFIX_FORCE_XE=1` | Force loading on hybrid systems even if `avconferenced` is listed in **nvmtl-dgpu.txt** |
@@ -71,7 +71,6 @@ Evaluated in `avconferenced`, `SidecarDisplayAgent`, and `vcp*`:
 
 ## Limitations
 
-- Wireless Sidecar on the Intel Xe hardware-encode (`XeEncVT` / [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx)) path still hits occasional brief stutters during sustained fast window drags (unresolved).
 - Streams `4:2:0` (`420v`), not `4:4:4`. Saturated red/blue 1 px text edges are softer than HEVC `444f` in [SidecarFix-NV](https://github.com/KSLengYu/SidecarFix-NV).
 - When falling back to `apple-vt` (neither `XeEncVT` nor `libx264` available), sustained full-screen window dragging at `2420 × 1668` drops to ~32.2 fps on Core Ultra 7 255HX.
 - `VideoToolbox`, `VideoProcessing`, and `CoreGraphics` inline prologues/signatures are checked before patching (verified on macOS 26.7.3 `25G342`); if a future macOS build changes them, those hooks log a mismatch and skip patching instead of crashing.
