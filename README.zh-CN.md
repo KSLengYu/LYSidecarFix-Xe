@@ -26,7 +26,7 @@
 ## 环境要求
 
 - 支持 AVX2（`hw.optional.avx2_0 = 1`）的 x86_64 macOS，已安装 Xcode Command Line Tools（`clang`）。
-- 若要启用 `XeEncVT` 硬件编码与 `'XGDR'` 消费端表面等待，需安装 [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) `main` 分支 **c00630c** 及以上版本（`XeMTLDriver.bundle`、`libxeencvt.dylib` 与 `XeGfxAccel.kext`）。在未带 `GT1` 媒体驱动与 `'XGDR'` selector `5`/`2` 的 **v0.5** 上会自动退回 `x264` 或 `apple-vt`（无消费端等待同步）。
+- 若要启用 `'XGDR'` selector `5`（`nvXeSurfWait`）消费端等待与 AQP QP 补偿，需安装 [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) `main` 分支 **6edc62e** 及以上版本（`XeMTLDriver.bundle`、`libxeencvt.dylib` 与 `XeGfxAccel.kext`；**c00630c** 仅提供 GT1 `XeEncVT` 与 selector `2` 回退）。在未带 `GT1` 媒体驱动与 `'XGDR'` selector `5`/`2` 的 **v0.5** 上会自动退回 `x264` 或 `apple-vt`（无消费端等待同步）。
 - iPad 随航可通过 USB 或 AWDL 无线正常配对。
 
 ## 安装与卸载

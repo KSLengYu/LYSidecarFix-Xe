@@ -21,12 +21,12 @@ No GPL code is bundled in this repository.
 - Autoloads **libxevencvt.dylib** from `XeMTLDriver` inside `avconferenced`, `SidecarDisplayAgent`, and `vcp*` without touching OpenCore.
 - Forces `CGDisplayStream` to capture raw `BGRA` (`0x42475241`) to skip `WindowServer` Metal YUV shader stalls, waits for Intel Xe GPU completion via `NMXAccel` `'XGDR'` selector `5` (with selector `2` fallback) before locking the source surface, and converts `BGRA -> 420v` on CPU via 16-band AVX2 into a 12-slot `IOSurface` ring (~1.3 ms/frame at `2420 × 1668`).
 - Forces 1-tile 60 fps negotiation in `AVConference`, stripping RTP Payload 100 (HEVC) unless `xe-hevc` is active.
-- Installs **com.sidecarfix-xe.sysctl.plist** to set `debug.nvaccel_pageoff_unlocked_wait=1` on hybrid Xe + NVIDIA machines.
+- Installs **com.sidecarfix-xe.sysctl.plist** to set `debug.nvaccel_pageoff_unlocked_wait=1` on hybrid Xe + NVIDIA machines. If `nvmtl-dgpu.txt` does not assign Sidecar processes to the dGPU, or the dGPU is in `0 W D3cold`, Sidecar runs on the iGPU/CPU without waking the dGPU.
 
 ## Requirements
 
 - macOS x86_64 with AVX2 (`hw.optional.avx2_0 = 1`) and Xcode Command Line Tools (`clang`).
-- For hardware encoding (`xe-h264` / `xe-hevc`) and `'XGDR'` consumer surface wait: [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) `main` commit **c00630c** or later (`XeMTLDriver.bundle`, `libxeencvt.dylib`, and `XeGfxAccel.kext`). On **v0.5** without `GT1` media / `'XGDR'` selector `5`/`2`, it falls back to `x264` or `apple-vt` without consumer-side surface sync.
+- For hardware encoding (`xe-h264` / `xe-hevc`) and `'XGDR'` selector `5` (`nvXeSurfWait`) plus AQP QP compensation: [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) `main` commit **6edc62e** or later (`XeMTLDriver.bundle`, `libxeencvt.dylib`, and `XeGfxAccel.kext`; **c00630c** provides GT1 `XeEncVT` and selector `2` fallback only). On **v0.5** without `GT1` media / `'XGDR'` selector `5`/`2`, it falls back to `x264` or `apple-vt` without consumer-side surface sync.
 - Working iPad Sidecar pairing over USB or AWDL Wi-Fi.
 
 ## Install
