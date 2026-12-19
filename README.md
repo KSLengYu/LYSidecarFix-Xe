@@ -1,6 +1,8 @@
-# SidecarFix-Xe
+# LYSidecarFix-Xe
 
 [简体中文](README.zh-CN.md)
+
+Renamed from `SidecarFix-Xe`; runtime log strings remain `SidecarFix-Xe`.
 
 User-space Apple Sidecar fix for x86_64 macOS laptops running Intel Xe graphics via [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) (`XeMTLDriver.bundle`).
 
@@ -32,8 +34,8 @@ No GPL code is bundled in this repository.
 ## Install
 
 ```bash
-git clone https://github.com/KSLengYu/SidecarFix-Xe.git
-cd SidecarFix-Xe
+git clone https://github.com/KSLengYu/LYSidecarFix-Xe.git
+cd LYSidecarFix-Xe
 sudo ./install.sh
 ```
 
@@ -71,7 +73,7 @@ Evaluated in `avconferenced`, `SidecarDisplayAgent`, and `vcp*`:
 
 ## Limitations
 
-- Streams `4:2:0` (`420v`), not `4:4:4`. Saturated red/blue 1 px text edges are softer than HEVC `444f` in [SidecarFix-NV](https://github.com/KSLengYu/SidecarFix-NV).
+- Streams `4:2:0` (`420v`), not `4:4:4`. Saturated red/blue 1 px text edges are softer than HEVC `444f` in [LYSidecarFix-NV](https://github.com/KSLengYu/LYSidecarFix-NV).
 - When falling back to `apple-vt` (neither `XeEncVT` nor `libx264` available), sustained full-screen window dragging at `2420 × 1668` drops to ~32.2 fps on Core Ultra 7 255HX.
 - `VideoToolbox`, `VideoProcessing`, and `CoreGraphics` inline prologues/signatures are checked before patching (verified on macOS 26.7.3 `25G342`); if a future macOS build changes them, those hooks log a mismatch and skip patching instead of crashing.
 - Fast window dragging over wireless Sidecar can still stutter and is not confirmed fixed.
@@ -79,5 +81,5 @@ Evaluated in `avconferenced`, `SidecarDisplayAgent`, and `vcp*`:
 ## Credits & License
 
 - `watchthelight` ([watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx)) and fork [KSLengYu/WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx).
-- [SidecarFix-NV](https://github.com/KSLengYu/SidecarFix-NV)
+- [LYSidecarFix-NV](https://github.com/KSLengYu/LYSidecarFix-NV)
 - [Apache License 2.0](LICENSE), Copyright 2026 KSLengYu. See [NOTICE](NOTICE).

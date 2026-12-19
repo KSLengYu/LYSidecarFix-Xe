@@ -1,6 +1,8 @@
-# SidecarFix-Xe
+# LYSidecarFix-Xe
 
 [English](README.md)
+
+原仓库名 `SidecarFix-Xe`；运行日志标识仍为 `SidecarFix-Xe`。
 
 面向 [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx)（`XeMTLDriver.bundle`）Intel Xe 核显黑苹果笔记本的用户态随航（Sidecar）修复组件。
 
@@ -32,8 +34,8 @@
 ## 安装与卸载
 
 ```bash
-git clone https://github.com/KSLengYu/SidecarFix-Xe.git
-cd SidecarFix-Xe
+git clone https://github.com/KSLengYu/LYSidecarFix-Xe.git
+cd LYSidecarFix-Xe
 sudo ./install.sh
 ```
 
@@ -71,7 +73,7 @@ sudo ./uninstall.sh
 
 ## 局限
 
-- 当前传输格式为 `4:2:0`（`420v`），不支持 `4:4:4`，红底蓝字等高饱和度 1 px 彩边锐度不如 [SidecarFix-NV](https://github.com/KSLengYu/SidecarFix-NV) 的 HEVC `444f`。
+- 当前传输格式为 `4:2:0`（`420v`），不支持 `4:4:4`，红底蓝字等高饱和度 1 px 彩边锐度不如 [LYSidecarFix-NV](https://github.com/KSLengYu/LYSidecarFix-NV) 的 HEVC `444f`。
 - 仅在 `XeEncVT` 不可用且未安装 `libx264` 退回 `apple-vt` 时，Core Ultra 7 255HX 在 `2420 × 1668` 下连续全屏拖动大窗口的帧率约为 32.2 fps。
 - `VideoToolbox`、`VideoProcessing` 与 `CoreGraphics` 入口在打补丁前会校验特征字节（已在 macOS 26.7.3 `25G342` 验证）；若后续系统更新改动了函数指令，对应 Hook 会跳过而不把进程打崩。
 - 无线随航快速拖动窗口仍可能卡顿，尚未确认完全修复。
@@ -79,5 +81,5 @@ sudo ./uninstall.sh
 ## 致谢与协议
 
 - `watchthelight`（[watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx)）与分支 [KSLengYu/WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx)。
-- [SidecarFix-NV](https://github.com/KSLengYu/SidecarFix-NV)
+- [LYSidecarFix-NV](https://github.com/KSLengYu/LYSidecarFix-NV)
 - [Apache License 2.0](LICENSE)，Copyright 2026 KSLengYu，详见 [NOTICE](NOTICE)。
