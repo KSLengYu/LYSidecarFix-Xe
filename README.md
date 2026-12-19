@@ -18,7 +18,7 @@ No GPL code is bundled in this repository.
 
 ## What It Changes
 
-- Autoloads **libxevencvt.dylib** from `XeMTLDriver` inside `avconferenced`, `SidecarDisplayAgent`, and `vcp*` without touching OpenCore.
+- Autoloads **libxevencvt.dylib** (the SidecarFix-Xe shim, distinct from `WTLIntelGfx`'s `libxeencvt.dylib`) from `XeMTLDriver` inside `avconferenced`, `SidecarDisplayAgent`, and `vcp*` without touching OpenCore.
 - Forces `CGDisplayStream` to capture raw `BGRA` (`0x42475241`) to skip `WindowServer` Metal YUV shader stalls, waits for Intel Xe GPU completion via `NMXAccel` `'XGDR'` selector `5` (with selector `2` fallback) before locking the source surface, and converts `BGRA -> 420v` on CPU via 16-band AVX2 into a 12-slot `IOSurface` ring (~1.3 ms/frame at `2420 × 1668`).
 - Forces 1-tile 60 fps negotiation in `AVConference`, stripping RTP Payload 100 (HEVC) unless `xe-hevc` is active.
 - Installs **com.sidecarfix-xe.sysctl.plist** to set `debug.nvaccel_pageoff_unlocked_wait=1` on hybrid Xe + NVIDIA machines. If `nvmtl-dgpu.txt` does not assign Sidecar processes to the dGPU, or the dGPU is in `0 W D3cold`, Sidecar runs on the iGPU/CPU without waking the dGPU.
@@ -74,9 +74,10 @@ Evaluated in `avconferenced`, `SidecarDisplayAgent`, and `vcp*`:
 - Streams `4:2:0` (`420v`), not `4:4:4`. Saturated red/blue 1 px text edges are softer than HEVC `444f` in [SidecarFix-NV](https://github.com/KSLengYu/SidecarFix-NV).
 - When falling back to `apple-vt` (neither `XeEncVT` nor `libx264` available), sustained full-screen window dragging at `2420 × 1668` drops to ~32.2 fps on Core Ultra 7 255HX.
 - `VideoToolbox`, `VideoProcessing`, and `CoreGraphics` inline prologues/signatures are checked before patching (verified on macOS 26.7.3 `25G342`); if a future macOS build changes them, those hooks log a mismatch and skip patching instead of crashing.
+- Fast window dragging over wireless Sidecar can still stutter and is not confirmed fixed.
 
 ## Credits & License
 
-- [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx)
+- `watchthelight` ([watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx)) and fork [KSLengYu/WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx).
 - [SidecarFix-NV](https://github.com/KSLengYu/SidecarFix-NV)
 - [Apache License 2.0](LICENSE), Copyright 2026 KSLengYu. See [NOTICE](NOTICE).

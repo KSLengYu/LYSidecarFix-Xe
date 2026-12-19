@@ -4,7 +4,7 @@
 
 面向 [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx)（`XeMTLDriver.bundle`）Intel Xe 核显黑苹果笔记本的用户态随航（Sidecar）修复组件。
 
-> 搭配 [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) 的 `XeEncVT` H.264 硬编（`tier=xe-h264`）与 `XGDR` 表面同步下，有线与无线随航均实测稳定：`CGDS_RATE` ~55 fps，`Enc_time 8-10 ms`，`drop_fps=0.00`，`Uplink PLR=0.00%`，`RTT 4-5 ms`。
+> 搭配 [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx) 的 `XeEncVT` H.264 硬编（`tier=xe-h264`）与 `XGDR` 表面同步实测：`CGDS_RATE` ~55 fps，`Enc_time 8-10 ms`，`drop_fps=0.00`，`Uplink PLR=0.00%`，`RTT 4-5 ms`（无线快速拖窗仍可能卡顿，见下文局限）。
 
 ## 编码档位
 
@@ -18,7 +18,7 @@
 
 ## 做了什么
 
-- 由 `XeMTLDriver` 在 `avconferenced`、`SidecarDisplayAgent` 与 `vcp*` 进程启动时自动加载 **libxevencvt.dylib**，不改 OpenCore / EFI。
+- 由 `XeMTLDriver` 在 `avconferenced`、`SidecarDisplayAgent` 与 `vcp*` 进程启动时自动加载 **libxevencvt.dylib**（SidecarFix-Xe 注入库，区别于 `WTLIntelGfx` 的 `libxeencvt.dylib`），不改 OpenCore / EFI。
 - 拦截 `CGDisplayStream` 强制按原生 `BGRA`（`0x42475241`）抓屏绕开 `WindowServer` 的 Metal YUV 转换卡顿，并在锁源表面前通过 `NMXAccel` `'XGDR'` selector `5`（回退 selector `2`）等待核显渲染完成，再用 16 分带 AVX2 BT.709 写入 12 槽 `420v` 环形池（`2420 × 1668` 单帧转换约 1.3 ms）。
 - 强制 `AVConference` 协商为单分块（1-tile）60 fps；非 `xe-hevc` 档位下剔除 RTP Payload 100（HEVC）。
 - 在 Xe + NVIDIA 混合双显机型上通过 **com.sidecarfix-xe.sysctl.plist** 自动开启 `debug.nvaccel_pageoff_unlocked_wait=1`。若 `nvmtl-dgpu.txt` 未将随航进程划给独显（或独显处于 `0W D3cold`），自动走核显/CPU 随航而不唤醒独显。
@@ -74,9 +74,10 @@ sudo ./uninstall.sh
 - 当前传输格式为 `4:2:0`（`420v`），不支持 `4:4:4`，红底蓝字等高饱和度 1 px 彩边锐度不如 [SidecarFix-NV](https://github.com/KSLengYu/SidecarFix-NV) 的 HEVC `444f`。
 - 仅在 `XeEncVT` 不可用且未安装 `libx264` 退回 `apple-vt` 时，Core Ultra 7 255HX 在 `2420 × 1668` 下连续全屏拖动大窗口的帧率约为 32.2 fps。
 - `VideoToolbox`、`VideoProcessing` 与 `CoreGraphics` 入口在打补丁前会校验特征字节（已在 macOS 26.7.3 `25G342` 验证）；若后续系统更新改动了函数指令，对应 Hook 会跳过而不把进程打崩。
+- 无线随航快速拖动窗口仍可能卡顿，尚未确认完全修复。
 
 ## 致谢与协议
 
-- [WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx)
+- `watchthelight`（[watchthelight-labs/WTLIntelGfx](https://github.com/watchthelight-labs/WTLIntelGfx)）与分支 [KSLengYu/WTLIntelGfx](https://github.com/KSLengYu/WTLIntelGfx)。
 - [SidecarFix-NV](https://github.com/KSLengYu/SidecarFix-NV)
 - [Apache License 2.0](LICENSE)，Copyright 2026 KSLengYu，详见 [NOTICE](NOTICE)。
